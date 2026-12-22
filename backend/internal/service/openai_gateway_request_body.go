@@ -2232,8 +2232,12 @@ func extractOpenAIReasoningEffortFromView(view openAIRequestView, modelCandidate
 	if reasoningEffort == "" {
 		reasoningEffort = view.ReasoningEffortTop
 	}
+	return normalizedBodyEffort(reasoningEffort, modelCandidates...)
+}
+
+func normalizedBodyEffort(reasoningEffort string, modelCandidates ...string) *string {
 	if reasoningEffort != "" {
-		normalized := normalizeOpenAIReasoningEffortForModel(reasoningEffort, model)
+		normalized := normalizeOpenAIReasoningEffortForModel(reasoningEffort, firstNonEmpty(modelCandidates...))
 		if normalized == "" {
 			return nil
 		}
@@ -2260,19 +2264,7 @@ func extractOpenAIReasoningEffortFromBody(body []byte, modelCandidates ...string
 	if reasoningEffort == "" {
 		reasoningEffort = strings.TrimSpace(gjson.GetBytes(body, "reasoning_effort").String())
 	}
-	if reasoningEffort != "" {
-		normalized := normalizeOpenAIReasoningEffortForModel(reasoningEffort, model)
-		if normalized == "" {
-			return nil
-		}
-		return &normalized
-	}
-
-	value := deriveOpenAIReasoningEffortFromModelCandidates(modelCandidates)
-	if value == "" {
-		return nil
-	}
-	return &value
+	return normalizedBodyEffort(reasoningEffort, modelCandidates...)
 }
 
 const responsesConfigurationUpdate = "configuration_update"
@@ -2291,7 +2283,10 @@ func latestResponsesInputEffort(body []byte, accept func(string) bool) (int, str
 	if !bytes.Contains(body, []byte(responsesConfigurationUpdate)) && !JSONMayEscapePlainASCII(body) {
 		return -1, ""
 	}
-	input := parseRawJSONView(body).Get("input")
+	return latestInputArrayEffort(parseRawJSONView(body).Get("input"), accept)
+}
+
+func latestInputArrayEffort(input gjson.Result, accept func(string) bool) (int, string) {
 	if !input.IsArray() {
 		return -1, ""
 	}
@@ -2307,6 +2302,13 @@ func latestResponsesInputEffort(body []byte, accept func(string) bool) (int, str
 		return true
 	})
 	return lastIdx, latest
+}
+
+func ExplicitRequestedReasoningEffortFromContext(ctx context.Context, body []byte) string {
+	if e := OpenAIRequestEnvelopeFor(ctx, body); e != nil {
+		return e.ExplicitRequestedEffort
+	}
+	return explicitRequestedReasoningEffortFromBody(body)
 }
 
 func explicitRequestedReasoningEffortFromBody(body []byte) string {
@@ -2715,7 +2717,10 @@ func (s *OpenAIGatewayService) applyOpenAIFastPolicyToBody(ctx context.Context, 
 		}
 		body = updated
 	}
-	rawTier := gjson.GetBytes(body, "service_tier").String()
+	rawTier := ""
+	if env := OpenAIRequestEnvelopeFor(ctx, body); env == nil || env.HasServiceTier {
+		rawTier = gjson.GetBytes(body, "service_tier").String()
+	}
 	if rawTier == "" {
 		if s.shouldForceOpenAIFastPriorityForMissingTier(ctx, account, model) {
 			updated, err := sjson.SetBytes(body, "service_tier", OpenAIFastTierPriority)

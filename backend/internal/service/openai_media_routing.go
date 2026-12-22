@@ -61,6 +61,9 @@ func (c *openAIMediaCapabilityCache) remember(a *Account, model string, cap open
 }
 
 func (s *OpenAIGatewayService) WithOpenAIMediaRequest(ctx context.Context, body []byte) context.Context {
+	if e := OpenAIRequestEnvelopeFor(ctx, body); e != nil && e.MessagesPlainTextOnly && !e.HasInput && !e.HasTools && ctx.Value(mediaRouteKey{}) == nil {
+		return ctx
+	}
 	required := openAIMediaRequirements(body)
 	if required == 0 && ctx.Value(mediaRouteKey{}) == nil {
 		return ctx
