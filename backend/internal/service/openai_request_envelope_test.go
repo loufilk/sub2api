@@ -125,3 +125,13 @@ func TestOpenAIRequestEnvelopeFastValidation(t *testing.T) {
 		t.Fatalf("validator allocations: %v", n)
 	}
 }
+
+func TestOpenAIRequestEnvelopeMessageDuplicates(t *testing.T) {
+	for raw, want := range map[string]bool{`{"messages":[{"content":null}],"messages":[{}]}`: true, `{"mess\u0061ges":[{}],"messages":[]}`: false, `{"messages":[],"input":null}`: false} {
+		body := []byte(raw)
+		e, ok := ParseOpenAIRequestEnvelope(body)
+		if !ok || e.MessagesPlainTextOnly != want || ParseOpenAIRequestEnvelopeValidated(body).MessagesPlainTextOnly != want {
+			t.Fatal(raw)
+		}
+	}
+}

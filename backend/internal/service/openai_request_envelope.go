@@ -1,8 +1,8 @@
 package service
 
 import (
-	"bytes"
 	"context"
+	"slices"
 	"strings"
 	"unsafe"
 
@@ -33,10 +33,14 @@ func (e *OpenAIRequestEnvelope) MatchesBody(b []byte) bool {
 }
 
 func ParseOpenAIRequestEnvelope(body []byte) (*OpenAIRequestEnvelope, bool) {
-	if !fastValidJSONBytes(body) {
+	p := envelopeJSONCursor(body)
+	e := OpenAIRequestEnvelope{bodyPtr: unsafe.SliceData(body), bodyLen: len(body), StreamValid: true}
+	if !p.value(0, &e, nil) || skipOpenAIWSJSONSpace(p, 0) != len(p) {
 		return nil, false
 	}
-	return ParseOpenAIRequestEnvelopeValidated(body), true
+	e.MessagesPlainTextOnly = e.MessagesPlainTextOnly && !e.HasInput
+	e.ExplicitRequestedEffort = firstNonEmpty(e.ExplicitRequestedEffort, e.ReasoningEffortField, e.FlatReasoningEffort, e.OutputConfigEffort)
+	return &e, true
 }
 
 func envelopeSpan(body []byte, v gjson.Result) [2]int {
@@ -58,53 +62,17 @@ func envelopeScalar(s string) string {
 }
 
 func ParseOpenAIRequestEnvelopeValidated(body []byte) *OpenAIRequestEnvelope {
-	root := parseRawJSONView(body)
-	base := OpenAIRequestEnvelope{bodyPtr: unsafe.SliceData(body), bodyLen: len(body), StreamValid: true, object: root.IsObject()}
-	e := base
-	if !e.object {
-		return &e
+	e, ok := ParseOpenAIRequestEnvelope(body)
+	if !ok {
+		return &OpenAIRequestEnvelope{}
 	}
-	fields := [...]string{"model", "stream", "service_tier", "prompt_cache_key", "previous_response_id", "input", "messages", "tools", "functions", "metadata", "client_metadata", "reasoning", "reasoning_effort", "output_config", "thinking", "store", "conversation", "response"}
-	var seen uint32
-	escaped := false
-	root.ForEach(func(k, v gjson.Result) bool {
-		if strings.Contains(k.Raw, `\u`) {
-			escaped = true
-			return false
-		}
-		for i, name := range fields {
-			if k.Str != name {
-				continue
-			}
-			bit := uint32(1) << i
-			if seen&bit == 0 {
-				seen |= bit
-				e.readField(body, name, v)
-			}
-			break
-		}
-		return true
-	})
-	if escaped {
-		e = base
-		for _, name := range fields {
-			if v := root.Get(name); v.Exists() {
-				e.readField(body, name, v)
-			}
-		}
-	}
-	e.ExplicitRequestedEffort = firstNonEmpty(e.ReasoningEffortField, e.FlatReasoningEffort, e.OutputConfigEffort)
-	if e.HasInput && e.InputSpan[1] > e.InputSpan[0] {
-		if _, latest := latestInputArrayEffort(parseRawJSONView(body[e.InputSpan[0]:e.InputSpan[1]]), nil); latest != "" {
-			e.ExplicitRequestedEffort = envelopeScalar(latest)
-		}
-	} else if !e.HasInput && e.HasMessages && e.MessagesSpan[1] > e.MessagesSpan[0] {
-		e.MessagesPlainTextOnly = plainChatMessages(body[e.MessagesSpan[0]:e.MessagesSpan[1]])
-	}
-	return &e
+	return e
 }
 
-func (e *OpenAIRequestEnvelope) readField(body []byte, name string, v gjson.Result) {
+var envelopeFields = [...]string{"model", "stream", "service_tier", "prompt_cache_key", "previous_response_id", "input", "messages", "tools", "functions", "metadata", "client_metadata", "reasoning", "reasoning_effort", "output_config", "thinking", "store", "conversation", "response"}
+
+func (e *OpenAIRequestEnvelope) readField(name string, v gjson.Result) {
+	span := [2]int{v.Index, v.Index + len(v.Raw)}
 	scalar := func(r gjson.Result) string { return envelopeScalar(strings.TrimSpace(r.String())) }
 	switch name {
 	case "model":
@@ -126,24 +94,26 @@ func (e *OpenAIRequestEnvelope) readField(body []byte, name string, v gjson.Resu
 		e.PreviousResponseID = scalar(v)
 	case "input":
 		e.HasInput = true
-		e.InputSpan = envelopeSpan(body, v)
+		e.InputSpan = span
+		_, latest := latestInputArrayEffort(v, nil)
+		e.ExplicitRequestedEffort = envelopeScalar(latest)
 	case "messages":
 		e.HasMessages = true
-		e.MessagesSpan = envelopeSpan(body, v)
+		e.MessagesSpan = span
 	case "tools":
 		e.HasTools = true
-		e.ToolsSpan = envelopeSpan(body, v)
-		e.hasToolEntries = e.hasToolEntries || gjsonArrayHasElements(v)
+		e.ToolsSpan = span
+		e.hasToolEntries = e.hasToolEntries || v.IsArray() && strings.TrimLeft(v.Raw[1:], " \t\r\n")[0] != ']'
 	case "functions":
 		e.HasFunctions = true
-		e.hasToolEntries = e.hasToolEntries || gjsonArrayHasElements(v)
+		e.hasToolEntries = e.hasToolEntries || v.IsArray() && strings.TrimLeft(v.Raw[1:], " \t\r\n")[0] != ']'
 	case "metadata":
 		e.HasMetadata = true
-		e.MetadataSpan = envelopeSpan(body, v)
+		e.MetadataSpan = span
 		e.MetadataUserID = scalar(v.Get("user_id"))
 	case "client_metadata":
 		e.HasClientMetadata = true
-		e.ClientMetadataSpan = envelopeSpan(body, v)
+		e.ClientMetadataSpan = span
 		e.ClientMetadataSessionID = scalar(v.Get("session_id"))
 	case "reasoning":
 		e.HasReasoning = true
@@ -178,88 +148,6 @@ func (e *OpenAIRequestEnvelope) readField(body []byte, name string, v gjson.Resu
 	case "response":
 		e.hasResponse = true
 	}
-}
-
-// Jump to candidate closing quotes using the optimized byte search. Only
-// count backslashes immediately preceding a quote.
-func scanJSONStringEnd(b []byte, i int) int {
-	for i++; i < len(b); i++ {
-		n := bytes.IndexByte(b[i:], '"')
-		if n < 0 {
-			return len(b)
-		}
-		i += n
-		j := i
-		for j > 0 && b[j-1] == '\\' {
-			j--
-		}
-		if (i-j)%2 == 0 {
-			return i + 1
-		}
-	}
-	return len(b)
-}
-
-// Only flat message objects qualify. Unknown nested data or escaped keys
-// go through the full media classifier.
-func plainChatMessages(b []byte) bool {
-	if len(b) < 2 || b[0] != '[' {
-		return false
-	}
-	inMessage, content := false, false
-	for i := 1; i < len(b); {
-		switch b[i] {
-		case '{':
-			if inMessage {
-				return false
-			}
-			inMessage = true
-			content = false
-		case '}':
-			if !content {
-				return false
-			}
-			inMessage = false
-		case '[':
-			return false
-		case '"':
-			if !inMessage {
-				return false
-			}
-			end := scanJSONStringEnd(b, i)
-			j := end
-			for j < len(b) && b[j] <= ' ' {
-				j++
-			}
-			if j < len(b) && b[j] == ':' {
-				key := b[i+1 : end-1]
-				if bytes.IndexByte(key, '\\') >= 0 {
-					return false
-				}
-				switch string(key) {
-				case "audio", "image_url", "type", "output":
-					return false
-				case "content":
-					j++
-					for j < len(b) && b[j] <= ' ' {
-						j++
-					}
-					if j >= len(b) || (b[j] != '"' && b[j] != 'n') {
-						return false
-					}
-					content = true
-				}
-			}
-			i = end
-			continue
-		default:
-			if !inMessage && b[i] > ' ' && b[i] != ',' && b[i] != ']' {
-				return false
-			}
-		}
-		i++
-	}
-	return !inMessage
 }
 
 type openAIEnvelopeKey struct{}
@@ -303,7 +191,7 @@ type envelopeJSONCursor []byte
 
 func fastValidJSONBytes(body []byte) bool {
 	p := envelopeJSONCursor(body)
-	return p.value(0) && skipOpenAIWSJSONSpace(p, 0) == len(p)
+	return p.value(0, nil, nil) && skipOpenAIWSJSONSpace(p, 0) == len(p)
 }
 
 func (p *envelopeJSONCursor) take(c byte) bool {
@@ -315,7 +203,8 @@ func (p *envelopeJSONCursor) take(c byte) bool {
 	return true
 }
 
-func (p *envelopeJSONCursor) value(depth int) bool {
+func (p *envelopeJSONCursor) value(depth int, e *OpenAIRequestEnvelope, plain *bool) bool {
+	body := *p
 	var end byte
 	switch {
 	case p.take('"'):
@@ -338,15 +227,86 @@ func (p *envelopeJSONCursor) value(depth int) bool {
 	if depth >= 10000 {
 		return false
 	}
+	var seen uint32
+	var content, escaped bool
+	if e != nil && end == '}' {
+		e.object = true
+	}
 	for first := true; !p.take(end); first = false {
 		if !first && !p.take(',') {
 			return false
 		}
-		if end == '}' && !(p.take('"') && p.stringBody() && p.take(':')) {
+		var key, name string
+		if end == '}' {
+			if !p.take('"') {
+				return false
+			}
+			start := *p
+			if !p.stringBody() {
+				return false
+			}
+			key = openAIWSPayloadStringView(start[:len(start)-len(*p)-1])
+			if !p.take(':') {
+				return false
+			}
+		}
+		*p = (*p)[skipOpenAIWSJSONSpace(*p, 0):]
+		raw := *p
+		if len(raw) == 0 {
 			return false
 		}
-		if !p.value(depth + 1) {
+		child := plain
+		if e != nil && e.object {
+			escaped = escaped || strings.Contains(key, `\u`)
+			if i := slices.Index(envelopeFields[:], key); !escaped && i >= 0 && seen&(1<<i) == 0 {
+				seen |= 1 << i
+				name = key
+				if name == "messages" && raw[0] == '[' {
+					e.MessagesPlainTextOnly = true
+					child = &e.MessagesPlainTextOnly
+				}
+			}
+		}
+		if plain != nil && *plain {
+			// Only flat objects with string or null content qualify.
+			switch {
+			case depth == 1:
+				*plain = raw[0] == '{'
+			case key == "content":
+				content = true
+				*plain = raw[0] == '"' || raw[0] == 'n'
+			default:
+				*plain = raw[0] != '[' && raw[0] != '{' && !strings.Contains(key, `\`) &&
+					key != "audio" && key != "image_url" && key != "type" && key != "output"
+			}
+		}
+		if !p.value(depth+1, nil, child) {
 			return false
+		}
+		if name != "" {
+			v := gjson.Result{Type: gjson.JSON, Raw: openAIWSPayloadStringView(raw[:len(raw)-len(*p)])}
+			if raw[0] != '[' && raw[0] != '{' {
+				v = gjson.Parse(v.Raw)
+			}
+			v.Index = len(body) - len(raw)
+			e.readField(name, v)
+		}
+	}
+	if depth == 2 && plain != nil && !content {
+		*plain = false
+	}
+	if escaped {
+		*e = OpenAIRequestEnvelope{bodyPtr: e.bodyPtr, bodyLen: e.bodyLen, StreamValid: true, object: true}
+		root := parseRawJSONView(body)
+		for _, name := range envelopeFields {
+			if v := root.Get(name); v.Exists() {
+				e.readField(name, v)
+				if name == "messages" && v.IsArray() {
+					sub := envelopeJSONCursor(body[v.Index : v.Index+len(v.Raw)])
+					e.MessagesPlainTextOnly = true
+					sub.value(1, nil, &e.MessagesPlainTextOnly)
+				}
+			}
 		}
 	}
 	return true

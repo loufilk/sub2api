@@ -400,7 +400,17 @@ func normalizeLenientJSONRequestBody(ctx context.Context, body []byte, maxNormal
 	normalizedSize := int64(len(body))
 	inString := false
 	escaped := false
-	for _, b := range body {
+	for i := 0; i < len(body); {
+		if len(body)-i >= 8 {
+			w := binary.LittleEndian.Uint64(body[i:])
+			if (w&jsonHighBits | jsonControlMask(w) | jsonZeroMask(w^0x2222222222222222) | jsonZeroMask(w^0x5c5c5c5c5c5c5c5c)) == 0 {
+				escaped = false
+				i += 8
+				continue
+			}
+		}
+		b := body[i]
+		i++
 		if inString && isJSONControlByte(b) {
 			if maxNormalizedBytes-normalizedSize < 5 {
 				return requestBodyBuffer{}, &http.MaxBytesError{Limit: maxNormalizedBytes}
@@ -471,14 +481,27 @@ func appendJSONUnicodeEscape(dst []byte, b byte) []byte {
 	return append(dst, '\\', 'u', '0', '0', hex[b>>4], hex[b&0x0f])
 }
 
+const jsonHighBits = uint64(0x8080808080808080)
+
+func jsonZeroMask(w uint64) uint64 {
+	return (w - 0x0101010101010101) &^ w & jsonHighBits
+}
+
+func jsonControlMask(w uint64) uint64 {
+	return jsonZeroMask(w&0xe0e0e0e0e0e0e0e0) | jsonZeroMask(w^0x7f7f7f7f7f7f7f7f)
+}
+
 func hasJSONControlBytes(body []byte) bool {
-	const ones, high = uint64(0x0101010101010101), uint64(0x8080808080808080)
+	for len(body) >= 32 {
+		mask := jsonControlMask(binary.LittleEndian.Uint64(body)) | jsonControlMask(binary.LittleEndian.Uint64(body[8:])) |
+			jsonControlMask(binary.LittleEndian.Uint64(body[16:])) | jsonControlMask(binary.LittleEndian.Uint64(body[24:]))
+		if mask != 0 {
+			return true
+		}
+		body = body[32:]
+	}
 	for len(body) >= 8 {
-		word := binary.LittleEndian.Uint64(body)
-		// A zero byte identifies either a value below 0x20 or the DEL byte.
-		low := word & 0xe0e0e0e0e0e0e0e0
-		del := word ^ 0x7f7f7f7f7f7f7f7f
-		if (low-ones)&^low&high != 0 || (del-ones)&^del&high != 0 {
+		if jsonControlMask(binary.LittleEndian.Uint64(body)) != 0 {
 			return true
 		}
 		body = body[8:]
