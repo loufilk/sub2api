@@ -367,7 +367,7 @@ func (d *distillReplay) router(t *testing.T) http.Handler {
 	router := gin.New()
 	router.POST(distillPath, func(c *gin.Context) {
 		g := &service.Group{ID: 1, Platform: service.PlatformOpenAI, Status: service.StatusActive, Hydrated: true, RateMultiplier: 1}
-		k := &service.APIKey{ID: 2, UserID: 3, GroupID: &g.ID, Group: g, User: &service.User{ID: 3, Status: service.StatusActive, Balance: 1e9}}
+		k := &service.APIKey{ID: 2, UserID: 3, GroupID: &g.ID, Group: g, User: &service.User{ID: 3, Status: service.StatusActive, Balance: 1e9}, AllowLongContext: os.Getenv("DISTILL_REPLAY_RESTRICTED_KEY") != "1"}
 		c.Set(string(middleware.ContextKeyAPIKey), k)
 		c.Set(string(middleware.ContextKeyUser), middleware.AuthSubject{UserID: 3, Concurrency: d.concurrency})
 		c.Request = c.Request.WithContext(context.WithValue(c.Request.Context(), ctxkey.ClientRequestID, c.GetHeader("X-Fixture-ID")))
