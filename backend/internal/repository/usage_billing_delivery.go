@@ -27,7 +27,7 @@ func (r *usageBillingRepository) stageUsageBilling(ctx context.Context, cmd *ser
 	}
 	releaseSQL, err := r.admission.acquireSQL(ctx, r.db.Stats().MaxOpenConnections)
 	if err != nil {
-		return false, err
+		return false, service.WrapUsageBillingStageError(service.UsageBillingStageWaitSQLPermit, service.UsageBillingCertaintyDefiniteFailure, cmd.RequestID, err)
 	}
 	defer releaseSQL()
 	cmd.Normalize()
@@ -38,15 +38,15 @@ func (r *usageBillingRepository) stageUsageBilling(ctx context.Context, cmd *ser
 	}
 	raw, err := json.Marshal(e)
 	if err != nil {
-		return false, err
+		return false, service.WrapUsageBillingStageError(service.UsageBillingStageStageRecovery, service.UsageBillingCertaintyDefiniteFailure, cmd.RequestID, err)
 	}
 	command, err := json.Marshal(e.Command)
 	if err != nil {
-		return false, err
+		return false, service.WrapUsageBillingStageError(service.UsageBillingStageStageRecovery, service.UsageBillingCertaintyDefiniteFailure, cmd.RequestID, err)
 	}
 	tx, err := r.db.BeginTx(ctx, nil)
 	if err != nil {
-		return false, err
+		return false, service.WrapUsageBillingStageError(service.UsageBillingStageBeginTx, service.UsageBillingCertaintyDefiniteFailure, cmd.RequestID, err)
 	}
 	defer func() { _ = tx.Rollback() }()
 	inserted, err := tx.ExecContext(ctx, `INSERT INTO usage_billing_events
@@ -54,11 +54,11 @@ func (r *usageBillingRepository) stageUsageBilling(ctx context.Context, cmd *ser
 		VALUES($1,$2,$3,1,$4::jsonb,$5) ON CONFLICT(request_id,api_key_id) DO NOTHING`,
 		cmd.RequestID, cmd.APIKeyID, cmd.RequestFingerprint, string(raw), e.Usage.CreatedAt)
 	if err != nil {
-		return false, err
+		return false, service.WrapUsageBillingStageError(service.UsageBillingStageStageRecovery, service.UsageBillingCertaintyDefiniteFailure, cmd.RequestID, err)
 	}
 	n, err := inserted.RowsAffected()
 	if err != nil {
-		return false, err
+		return false, service.WrapUsageBillingStageError(service.UsageBillingStageStageRecovery, service.UsageBillingCertaintyDefiniteFailure, cmd.RequestID, err)
 	}
 	// Keep the first immutable usage snapshot. Repeated delivery may observe a
 	// later wall clock, but must never change the command, owner or monetary basis.
@@ -66,7 +66,7 @@ func (r *usageBillingRepository) stageUsageBilling(ctx context.Context, cmd *ser
 	err = tx.QueryRowContext(ctx, `SELECT schema_version=1 AND request_fingerprint=$3 AND ((payload->'command')-'PlatformUsageAt')=($4::jsonb-'PlatformUsageAt')
 		FROM usage_billing_events WHERE request_id=$1 AND api_key_id=$2`, cmd.RequestID, cmd.APIKeyID, cmd.RequestFingerprint, string(command)).Scan(&same)
 	if err != nil {
-		return false, err
+		return false, service.WrapUsageBillingStageError(service.UsageBillingStageStageRecovery, service.UsageBillingCertaintyDefiniteFailure, cmd.RequestID, err)
 	}
 	if !same {
 		return false, service.ErrUsageBillingRequestConflict
@@ -103,7 +103,7 @@ func (r *usageBillingRepository) stageUsageBilling(ctx context.Context, cmd *ser
 		// rollback. The read proves the command exists, not who created it.
 		return false, nil
 	}
-	return false, errors.Join(service.ErrUsageBillingOutcomeUnknown, err, checkErr)
+	return false, service.WrapUsageBillingStageError(service.UsageBillingStageCommitTx, service.UsageBillingCertaintyOutcomeUnknown, cmd.RequestID, errors.Join(service.ErrUsageBillingOutcomeUnknown, err, checkErr))
 }
 
 func validateUsageBillingEvent(e *service.UsageBillingEvent, key service.UsageBillingEventKey, fingerprint string) error {
@@ -135,13 +135,13 @@ func (r *usageBillingRepository) settleStagedUsageBilling(ctx context.Context, k
 	var owner string
 	releaseSQL, err := r.admission.acquireSQL(ctx, r.db.Stats().MaxOpenConnections)
 	if err != nil {
-		return nil, err
+		return nil, service.WrapUsageBillingStageError(service.UsageBillingStageWaitSQLPermit, service.UsageBillingCertaintyDefiniteFailure, key.RequestID, err)
 	}
 	err = r.db.QueryRowContext(ctx, `SELECT COALESCE(payload #>> '{command,UserID}', '')
 		FROM usage_billing_events WHERE request_id=$1 AND api_key_id=$2`, key.RequestID, key.APIKeyID).Scan(&owner)
 	releaseSQL()
 	if err != nil {
-		return nil, err
+		return nil, service.WrapUsageBillingStageError(service.UsageBillingStageStageRecovery, service.UsageBillingCertaintyDefiniteFailure, key.RequestID, err)
 	}
 	out, err := r.stagedLanes.apply(ctx, owner, key, r, recovery)
 	if errors.Is(err, errStagedBillingOwnerBusy) {
@@ -161,6 +161,11 @@ func (r *usageBillingRepository) settleStagedUsageBilling(ctx context.Context, k
 }
 
 func (r *usageBillingRepository) applyStagedUsageBillingOne(ctx context.Context, key service.UsageBillingEventKey, owner string) (_ *service.UsageBillingRecovery, err error) {
+	defer func() {
+		if err != nil {
+			err = service.WrapUsageBillingStageError(service.UsageBillingStageWriteEffects, service.UsageBillingCertaintyDefiniteFailure, key.RequestID, err)
+		}
+	}()
 	var release func()
 	defer func() {
 		if release != nil {
@@ -196,11 +201,11 @@ func (r *usageBillingRepository) applyStagedUsageBillingOne(ctx context.Context,
 	// starts. Back off that pending event too, so the next cycle can move on.
 	release, err = r.admission.acquire(ctx, owner, r.db.Stats().MaxOpenConnections)
 	if err != nil {
-		return nil, err
+		return nil, service.WrapUsageBillingStageError(service.UsageBillingStageStageRecovery, service.UsageBillingCertaintyDefiniteFailure, key.RequestID, err)
 	}
 	tx, err := r.db.BeginTx(ctx, nil)
 	if err != nil {
-		return nil, err
+		return nil, service.WrapUsageBillingStageError(service.UsageBillingStageStageRecovery, service.UsageBillingCertaintyDefiniteFailure, key.RequestID, err)
 	}
 	defer func() { _ = tx.Rollback() }()
 	var raw, resultRaw []byte
@@ -248,7 +253,10 @@ func (r *usageBillingRepository) applyStagedUsageBillingOne(ctx context.Context,
 		if err != nil {
 			return nil, err
 		}
-		return recovered, tx.Commit()
+		if err := tx.Commit(); err != nil {
+			return nil, service.WrapUsageBillingStageError(service.UsageBillingStageCommitTx, service.UsageBillingCertaintyOutcomeUnknown, key.RequestID, errors.Join(service.ErrUsageBillingOutcomeUnknown, err))
+		}
+		return recovered, nil
 	}
 	var existing bool
 	if err = tx.QueryRowContext(ctx, `SELECT EXISTS(SELECT 1 FROM usage_logs WHERE request_id=$1 AND api_key_id=$2)`, key.RequestID, key.APIKeyID).Scan(&existing); err != nil {
@@ -300,18 +308,18 @@ func (r *usageBillingRepository) applyStagedUsageBillingOne(ctx context.Context,
 			return recovered, nil
 		}
 	}
-	return nil, errors.Join(service.ErrUsageBillingOutcomeUnknown, err, checkErr)
+	return nil, service.WrapUsageBillingStageError(service.UsageBillingStageCommitTx, service.UsageBillingCertaintyOutcomeUnknown, key.RequestID, errors.Join(service.ErrUsageBillingOutcomeUnknown, err, checkErr))
 }
 
 func (r *usageBillingRepository) AcknowledgeUsageBillingCache(ctx context.Context, key service.UsageBillingEventKey) error {
 	release, err := r.admission.acquireSQL(ctx, r.db.Stats().MaxOpenConnections)
 	if err != nil {
-		return err
+		return service.WrapUsageBillingStageError(service.UsageBillingStagePostCommitAck, service.UsageBillingCertaintyDefiniteFailure, key.RequestID, err)
 	}
 	defer release()
 	_, err = r.db.ExecContext(ctx, `UPDATE usage_billing_events SET state='complete',completed_at=NOW(),failure_code=NULL
 		WHERE request_id=$1 AND api_key_id=$2 AND state='applied'`, key.RequestID, key.APIKeyID)
-	return err
+	return service.WrapUsageBillingStageError(service.UsageBillingStagePostCommitAck, service.UsageBillingCertaintyDefiniteFailure, key.RequestID, err)
 }
 
 func (r *usageBillingRepository) DeferUsageBillingCache(ctx context.Context, key service.UsageBillingEventKey) error {

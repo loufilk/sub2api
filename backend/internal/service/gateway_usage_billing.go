@@ -395,6 +395,9 @@ func buildUsageBillingCommand(requestID string, usageLog *UsageLog, p *postUsage
 func applyUsageBilling(ctx context.Context, requestID string, usageLog *UsageLog, p *postUsageBillingParams, deps *billingDeps, repo UsageBillingRepository) (applied bool, billingErr error) {
 	defer func() {
 		if billingErr != nil {
+			billingErr = WrapUsageBillingStageError(UsageBillingStageWriteEffects, UsageBillingCertaintyDefiniteFailure, requestID, billingErr)
+			stage, certainty, _ := ClassifyUsageBillingError(billingErr)
+			RecordUsageBillingFailureMetric(stage, certainty)
 			TeamRequestFromContext(ctx).Hold()
 		}
 	}()

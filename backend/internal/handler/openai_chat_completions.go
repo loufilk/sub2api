@@ -8,6 +8,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/Wei-Shaw/sub2api/internal/pkg/ctxkey"
 	"github.com/Wei-Shaw/sub2api/internal/pkg/ip"
 	"github.com/Wei-Shaw/sub2api/internal/pkg/logger"
 	"github.com/Wei-Shaw/sub2api/internal/pkg/openai_compat"
@@ -450,6 +451,11 @@ func (h *OpenAIGatewayHandler) ChatCompletions(c *gin.Context) {
 					PricingAt:          pricingAt,
 					CyberBlocked:       cyberBlocked,
 				}); err != nil {
+					internalReqID, _ := ctx.Value(ctxkey.RequestID).(string)
+					if internalReqID == "" {
+						internalReqID, _ = ctx.Value(ctxkey.ClientRequestID).(string)
+					}
+					stage, certainty, billingReqID := service.ClassifyUsageBillingError(err)
 					logger.L().With(
 						zap.String("component", "handler.openai_gateway.chat_completions"),
 						zap.Int64("user_id", subject.UserID),
@@ -457,6 +463,7 @@ func (h *OpenAIGatewayHandler) ChatCompletions(c *gin.Context) {
 						zap.Any("group_id", apiKey.GroupID),
 						zap.String("model", reqModel),
 						zap.Int64("account_id", account.ID),
+						zap.String("internal_request_id", internalReqID), zap.String("billing_request_id", billingReqID), zap.String("billing_stage", string(stage)), zap.String("outcome_certainty", string(certainty)),
 					).Error("openai_chat_completions.record_usage_failed", zap.Error(err))
 				}
 			})

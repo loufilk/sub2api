@@ -1594,6 +1594,11 @@ func (h *OpenAIGatewayHandler) Responses(c *gin.Context) {
 					CyberBlocked:       cyberBlocked,
 					NativeCompactionV2: nativeV2,
 				}); err != nil {
+					internalReqID, _ := ctx.Value(ctxkey.RequestID).(string)
+					if internalReqID == "" {
+						internalReqID, _ = ctx.Value(ctxkey.ClientRequestID).(string)
+					}
+					stage, certainty, billingReqID := service.ClassifyUsageBillingError(err)
 					logger.L().With(
 						zap.String("component", "handler.openai_gateway.responses"),
 						zap.Int64("user_id", subject.UserID),
@@ -1601,6 +1606,7 @@ func (h *OpenAIGatewayHandler) Responses(c *gin.Context) {
 						zap.Any("group_id", apiKey.GroupID),
 						zap.String("model", reqModel),
 						zap.Int64("account_id", account.ID),
+						zap.String("internal_request_id", internalReqID), zap.String("billing_request_id", billingReqID), zap.String("billing_stage", string(stage)), zap.String("outcome_certainty", string(certainty)),
 					).Error("openai.record_usage_failed", zap.Error(err))
 				}
 			})
@@ -5229,6 +5235,12 @@ func (h *OpenAIGatewayHandler) submitUsageRecordTask(parent context.Context, tas
 	if h.usageRecordWorkerPool != nil && !h.gatewayService.DurableUsageBillingEnabled() {
 		if mode := h.usageRecordWorkerPool.Submit(task); mode != service.UsageRecordSubmitModeDroppedStopped {
 			if mode.Dropped() {
+				service.RecordUsageBillingFailureMetric(service.UsageBillingStageQueueSubmit, service.UsageBillingCertaintyDefiniteFailure)
+				internalReqID, _ := parent.Value(ctxkey.RequestID).(string)
+				if internalReqID == "" {
+					internalReqID, _ = parent.Value(ctxkey.ClientRequestID).(string)
+				}
+				logger.L().With(zap.String("component", "handler.openai_gateway.responses"), zap.String("internal_request_id", internalReqID)).Warn("openai.usage_record_task_dropped")
 				abandon()
 			}
 			return

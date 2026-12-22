@@ -72,7 +72,7 @@ func (r *usageBillingRepository) ApplyUsage(ctx context.Context, cmd *service.Us
 	}
 	release, err := r.admission.acquireSQL(ctx, r.db.Stats().MaxOpenConnections)
 	if err != nil {
-		return nil, err
+		return nil, service.WrapUsageBillingStageError(service.UsageBillingStageWaitSQLPermit, service.UsageBillingCertaintyDefiniteFailure, cmd.RequestID, err)
 	}
 	defer release()
 	result, canonical, err := r.applyWithUsage(ctx, cmd, usage)
@@ -89,12 +89,12 @@ func (r *usageBillingRepository) ApplyUsage(ctx context.Context, cmd *service.Us
 func (r *usageBillingRepository) applyWithUsage(ctx context.Context, cmd *service.UsageBillingCommand, usage *service.UsageLog) (*service.UsageBillingApplyResult, *service.UsageLog, error) {
 	tx, err := r.db.BeginTx(ctx, nil)
 	if err != nil {
-		return nil, nil, err
+		return nil, nil, service.WrapUsageBillingStageError(service.UsageBillingStageBeginTx, service.UsageBillingCertaintyDefiniteFailure, cmd.RequestID, err)
 	}
 	defer func() { _ = tx.Rollback() }()
 	applied, err := r.claimUsageBillingKey(ctx, tx, cmd)
 	if err != nil {
-		return nil, nil, err
+		return nil, nil, service.WrapUsageBillingStageError(service.UsageBillingStageClaimDedup, service.UsageBillingCertaintyDefiniteFailure, cmd.RequestID, err)
 	}
 	result := &service.UsageBillingApplyResult{Applied: applied}
 	if !applied {
@@ -112,21 +112,21 @@ func (r *usageBillingRepository) applyWithUsage(ctx context.Context, cmd *servic
 		queuedID, err = enqueueBalanceSettlement(ctx, tx, cmd)
 		result.BalanceQueued = queuedID != 0
 		if err != nil {
-			return nil, nil, err
+			return nil, nil, service.WrapUsageBillingStageError(service.UsageBillingStageWriteEffects, service.UsageBillingCertaintyDefiniteFailure, cmd.RequestID, err)
 		}
 	}
 	if err := r.applyUsageBillingEffects(ctx, tx, cmd, result); err != nil {
-		return nil, nil, err
+		return nil, nil, service.WrapUsageBillingStageError(service.UsageBillingStageWriteEffects, service.UsageBillingCertaintyDefiniteFailure, cmd.RequestID, err)
 	}
 	if err := writeUsageBillingQuote(ctx, tx, cmd, result.BalanceQueued); err != nil {
-		return nil, nil, err
+		return nil, nil, service.WrapUsageBillingStageError(service.UsageBillingStageWriteEffects, service.UsageBillingCertaintyDefiniteFailure, cmd.RequestID, err)
 	}
 	if usage != nil {
 		canonical := *usage
 		logs := usageLogRepository{sql: tx}
 		inserted, err := logs.createSingle(ctx, tx, &canonical)
 		if err != nil {
-			return nil, nil, err
+			return nil, nil, service.WrapUsageBillingStageError(service.UsageBillingStageWriteEffects, service.UsageBillingCertaintyDefiniteFailure, cmd.RequestID, err)
 		}
 		if !inserted {
 			return nil, nil, service.ErrUsageBillingRequestConflict
@@ -139,11 +139,11 @@ func (r *usageBillingRepository) applyWithUsage(ctx context.Context, cmd *servic
             SELECT user_id,id%128,amount_usd,1 FROM billing_balance_settlements WHERE id=$1
             ON CONFLICT(user_id,stripe) DO UPDATE SET
             amount_usd=p.amount_usd+EXCLUDED.amount_usd,event_count=p.event_count+1`, queuedID); err != nil {
-			return nil, nil, err
+			return nil, nil, service.WrapUsageBillingStageError(service.UsageBillingStageWriteEffects, service.UsageBillingCertaintyDefiniteFailure, cmd.RequestID, err)
 		}
 	}
 	if err := tx.Commit(); err != nil {
-		return nil, nil, err
+		return nil, nil, service.WrapUsageBillingStageError(service.UsageBillingStageCommitTx, service.UsageBillingCertaintyOutcomeUnknown, cmd.RequestID, errors.Join(service.ErrUsageBillingOutcomeUnknown, err))
 	}
 	return result, usage, nil
 }
