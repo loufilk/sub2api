@@ -2,6 +2,7 @@ package service
 
 import (
 	"bufio"
+	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
@@ -260,14 +261,19 @@ func (s *OpenAIGatewayService) forwardAsChatCompletions(
 	}()
 
 	// 1. Parse Chat Completions request
-	var chatReq apicompat.ChatCompletionsRequest
-	if err := parseChatRequestForBridge(body, account.Platform, &chatReq); err != nil {
+	parseMode := "standard"
+	if account.Platform == PlatformKimi {
+		parseMode = "kimi"
+	}
+	chatReqPtr, bodySeedParts, parseErr := cachedChatRequest(ctx, c, body, parseMode)
+	if parseErr != nil {
 		message := "Failed to parse request body"
 		if account.Platform == PlatformKimi {
-			message = err.Error()
+			message = parseErr.Error()
 		}
-		return nil, rejectGatewayRequest(c, writeChatCompletionsError, message, fmt.Errorf("parse chat completions request: %w", err))
+		return nil, rejectGatewayRequest(c, writeChatCompletionsError, message, fmt.Errorf("parse chat completions request: %w", parseErr))
 	}
+	chatReq := *chatReqPtr
 	originalModel := chatReq.Model
 	clientStream := chatReq.Stream
 
@@ -282,7 +288,7 @@ func (s *OpenAIGatewayService) forwardAsChatCompletions(
 	promptCacheKey = strings.TrimSpace(promptCacheKey)
 	compatPromptCacheInjected := false
 	if promptCacheKey == "" && !isResponsesShape && (account.UsesOpenAICodexProtocol() || account.IsOpenAIApiKey()) && shouldAutoInjectPromptCacheKeyForCompat(upstreamModel) {
-		promptCacheKey = deriveCompatPromptCacheKey(&chatReq, upstreamModel)
+		promptCacheKey = deriveCompatPromptCacheKeyWithSeeds(&chatReq, upstreamModel, bodySeedParts)
 		compatPromptCacheInjected = promptCacheKey != ""
 		if compatPromptCacheInjected && account.IsOpenAIApiKey() {
 			promptCacheKey = isolateOpenAISessionID(getAPIKeyIDFromContext(c), promptCacheKey)
@@ -430,16 +436,9 @@ func (s *OpenAIGatewayService) forwardAsChatCompletions(
 
 	if account.Type == AccountTypeAPIKey {
 		if trimmedKey := strings.TrimSpace(promptCacheKey); trimmedKey != "" {
-			var reqBody map[string]any
-			if err := json.Unmarshal(responsesBody, &reqBody); err != nil {
-				return nil, fmt.Errorf("unmarshal for prompt cache key injection: %w", err)
-			}
-			if existing, ok := reqBody["prompt_cache_key"].(string); !ok || strings.TrimSpace(existing) == "" {
-				reqBody["prompt_cache_key"] = trimmedKey
-				responsesBody, err = json.Marshal(reqBody)
-				if err != nil {
-					return nil, fmt.Errorf("remarshal after prompt cache key injection: %w", err)
-				}
+			responsesBody, err = injectPromptCacheKey(responsesBody, trimmedKey)
+			if err != nil {
+				return nil, fmt.Errorf("inject prompt cache key: %w", err)
 			}
 		}
 	}
@@ -782,6 +781,70 @@ func isConvertedResponsesInputStringRejection(status int, responseBody []byte) b
 	}
 	message = strings.ToLower(strings.TrimSpace(message))
 	return responsesInvalidInputTypeMessage.MatchString(message)
+}
+
+func injectPromptCacheKey(body []byte, trimmedKey string) ([]byte, error) {
+	if canPatchPromptCacheKey(body) {
+		existing := gjson.GetBytes(body, "prompt_cache_key")
+		if existing.Type == gjson.String && strings.TrimSpace(existing.String()) != "" {
+			return body, nil
+		}
+		return sjson.SetBytes(body, "prompt_cache_key", trimmedKey)
+	}
+
+	// Use the original decoder for last-wins semantics and exact JSON errors.
+	var obj map[string]any
+	if err := json.Unmarshal(body, &obj); err != nil {
+		return nil, err
+	}
+	if obj == nil {
+		return nil, errors.New("expected JSON object")
+	}
+	if existing, ok := obj["prompt_cache_key"].(string); ok && strings.TrimSpace(existing) != "" {
+		return body, nil
+	}
+	obj["prompt_cache_key"] = trimmedKey
+	return json.Marshal(obj)
+}
+
+// canPatchPromptCacheKey checks for duplicate top-level cache keys and numbers
+// that encoding/json cannot decode as float64, without copying nested values.
+func canPatchPromptCacheKey(body []byte) bool {
+	if !json.Valid(body) || body[skipOpenAIWSJSONSpace(body, 0)] != '{' {
+		return false
+	}
+	depth, seen := 0, false
+	for i := 0; i < len(body); i++ {
+		switch body[i] {
+		case '{', '[':
+			depth++
+		case '}', ']':
+			depth--
+		case '"':
+			end := scanOpenAIWSJSONString(body, i)
+			if depth == 1 && body[skipOpenAIWSJSONSpace(body, end)] == ':' &&
+				newOpenAIResponsesJSONKey(body[i:end]).is("prompt_cache_key") {
+				if seen {
+					return false
+				}
+				seen = true
+			}
+			i = end - 1
+		case '-', '0', '1', '2', '3', '4', '5', '6', '7', '8', '9':
+			start := i
+			for !isCanonicalJSONDelimiter(body[i+1]) {
+				i++
+			}
+			// Without an exponent, overflow requires at least 309 digits.
+			num := body[start : i+1]
+			if len(num) >= 309 || bytes.ContainsAny(num, "eE") {
+				if _, err := strconv.ParseFloat(string(num), 64); err != nil {
+					return false
+				}
+			}
+		}
+	}
+	return true
 }
 
 func normalizeResponsesRequestServiceTier(req *apicompat.ResponsesRequest) {

@@ -31,6 +31,10 @@ func deriveCompatPromptCacheKey(req *apicompat.ChatCompletionsRequest, mappedMod
 	if req == nil {
 		return ""
 	}
+	return deriveCompatPromptCacheKeyWithSeeds(req, mappedModel, compatBodySeedParts(req))
+}
+
+func deriveCompatPromptCacheKeyWithSeeds(req *apicompat.ChatCompletionsRequest, mappedModel string, bodyParts []string) string {
 
 	normalizedModel := normalizeCodexModel(strings.TrimSpace(mappedModel))
 	if normalizedModel == "" {
@@ -41,6 +45,15 @@ func deriveCompatPromptCacheKey(req *apicompat.ChatCompletionsRequest, mappedMod
 	}
 
 	seedParts := []string{"model=" + normalizedModel}
+	seedParts = append(seedParts, bodyParts...)
+	return compatPromptCacheKeyPrefix + hashSensitiveValueForLog(strings.Join(seedParts, "|"))
+}
+
+func compatBodySeedParts(req *apicompat.ChatCompletionsRequest) []string {
+	if req == nil {
+		return nil
+	}
+	seedParts := make([]string, 0, 6)
 	if req.ReasoningEffort != "" {
 		seedParts = append(seedParts, "reasoning_effort="+strings.TrimSpace(req.ReasoningEffort))
 	}
@@ -71,7 +84,7 @@ func deriveCompatPromptCacheKey(req *apicompat.ChatCompletionsRequest, mappedMod
 		}
 	}
 
-	return compatPromptCacheKeyPrefix + hashSensitiveValueForLog(strings.Join(seedParts, "|"))
+	return seedParts
 }
 
 func deriveAnthropicCompatPromptCacheKey(req *apicompat.AnthropicRequest, mappedModel string) string {
