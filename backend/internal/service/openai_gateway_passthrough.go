@@ -743,7 +743,9 @@ func (s *OpenAIGatewayService) buildUpstreamRequestOpenAIPassthrough(
 		return nil, normalizeErr
 	}
 
-	req, err := http.NewRequestWithContext(withOAuth429WireBody(ctx, body), http.MethodPost, targetURL, bytes.NewReader(body))
+	requestCtx := withOAuth429WireBody(ctx, body)
+	requestCtx = s.withPreparedRequestTimezoneBody(requestCtx, account, body)
+	req, err := http.NewRequestWithContext(requestCtx, http.MethodPost, targetURL, bytes.NewReader(body))
 	if err != nil {
 		return nil, err
 	}

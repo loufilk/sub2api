@@ -269,7 +269,9 @@ func (s *OpenAIGatewayService) sendCCUpstreamRequest(
 		return nil, err
 	}
 	upstreamCtx, releaseUpstreamCtx := detachUpstreamContext(ctx)
-	upstreamReq, err := http.NewRequestWithContext(withOAuth429WireBody(upstreamCtx, body), http.MethodPost, targetURL, bytes.NewReader(body))
+	requestCtx := withOAuth429WireBody(upstreamCtx, body)
+	requestCtx = s.withPreparedRequestTimezoneBody(requestCtx, account, body)
+	upstreamReq, err := http.NewRequestWithContext(requestCtx, http.MethodPost, targetURL, bytes.NewReader(body))
 	releaseUpstreamCtx()
 	if err != nil {
 		return nil, fmt.Errorf("build upstream request: %w", err)

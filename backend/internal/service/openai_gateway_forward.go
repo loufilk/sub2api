@@ -2342,7 +2342,9 @@ func (s *OpenAIGatewayService) buildUpstreamRequest(ctx context.Context, c *gin.
 		return nil, err
 	}
 
-	req, err := http.NewRequestWithContext(withOAuth429WireBody(ctx, body), "POST", targetURL, bytes.NewReader(body))
+	requestCtx := withOAuth429WireBody(ctx, body)
+	requestCtx = s.withPreparedRequestTimezoneBody(requestCtx, account, body)
+	req, err := http.NewRequestWithContext(requestCtx, "POST", targetURL, bytes.NewReader(body))
 	if err != nil {
 		return nil, err
 	}

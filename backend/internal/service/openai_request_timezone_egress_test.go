@@ -59,6 +59,123 @@ func TestRequestTimezoneHeadersManualAndAuto(t *testing.T) {
 	}
 }
 
+func TestPreparedTimezoneMetadataAndFallback(t *testing.T) {
+	probe := &egressTimezoneProber{probe: func(_ context.Context, proxy string) (*ProxyExitInfo, int64, error) {
+		if proxy == "switch" {
+			return &ProxyExitInfo{IP: "203.0.113.8", Timezone: "Asia/Singapore"}, 0, nil
+		}
+		return &ProxyExitInfo{IP: "203.0.113.7", Timezone: "Asia/Tokyo"}, 0, nil
+	}}
+	svc := timezoneAutoService(true, true, probe)
+	account := &Account{ID: 1, Platform: PlatformOpenAI}
+	ctx := svc.withRequestTimezoneEgress(context.Background(), account)
+	for _, body := range [][]byte{[]byte(`{"input":"hello"}`), []byte(`{"input":[{"role":"user","content":[{"type":"input_text","text":"<environment_context><timezone>Asia/Tokyo</timezone></environment_context>"}]}]}`), []byte(`{"tools":[{"type":"web_search","user_location":{"timezone":"Asia/Tokyo"}}]}`)} {
+		preparedCtx := svc.withPreparedRequestTimezoneBody(ctx, account, body)
+		req, err := http.NewRequestWithContext(preparedCtx, "POST", "https://example.com", bytes.NewReader(body))
+		require.NoError(t, err)
+		got, err := BindOpenAIRequestTimezone(req, "proxy-A")
+		require.NoError(t, err)
+		data, err := io.ReadAll(got.Body)
+		require.NoError(t, err)
+		require.Equal(t, body, data)
+	}
+	for _, tc := range []struct{ name, body string }{
+		{"uppercase input", `{"INPUT":[{"role":"user","content":"<environment_context><timezone>Asia/Shanghai</timezone></environment_context>"}]}`},
+		{"uppercase tools", `{"TOOLS":[{"type":"web_search","user_location":{"timezone":"America/New_York"}}]}`},
+		{"mixed keys", `{"InPuT":[{"role":"user","content":"<environment_context><timezone>Asia/Shanghai</timezone></environment_context>"}],"tools":[{"type":"web_search","user_location":{"timezone":"Asia/Tokyo"}}]}`},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			body := []byte(tc.body)
+			preparedCtx := svc.withPreparedRequestTimezoneBody(ctx, account, body)
+			meta := preparedCtx.Value(preparedTimezoneContextKey{}).(*openAIRequestTimezonePreparedBody)
+			require.True(t, meta.hasTimezoneTargets)
+			require.Empty(t, meta.appliedTimezone)
+
+			bind := func(ctx context.Context, proxy string) []byte {
+				t.Helper()
+				req, err := http.NewRequestWithContext(ctx, http.MethodPost, "https://example.com", bytes.NewReader(body))
+				require.NoError(t, err)
+				got, err := BindOpenAIRequestTimezone(req, proxy)
+				require.NoError(t, err)
+				data, err := io.ReadAll(got.Body)
+				require.NoError(t, err)
+				require.NoError(t, got.Body.Close())
+				return data
+			}
+			for _, proxy := range []string{"proxy-A", "switch"} {
+				want := bind(ctx, proxy)
+				got := bind(preparedCtx, proxy)
+				require.Equal(t, want, got)
+				if tc.name == "mixed keys" && proxy == "switch" {
+					require.Equal(t, "Asia/Singapore", gjson.GetBytes(got, "tools.0.user_location.timezone").String())
+				}
+			}
+		})
+	}
+	mixedBody := localeTestBody([]string{"<environment_context><timezone>Asia/Tokyo</timezone></environment_context>"}, nil)
+	mixedCtx := svc.withPreparedRequestTimezoneBody(ctx, account, mixedBody)
+	mixedReq, err := http.NewRequestWithContext(mixedCtx, "POST", "https://example.com", bytes.NewReader(mixedBody))
+	require.NoError(t, err)
+	mixedGot, err := BindOpenAIRequestTimezone(mixedReq, "proxy-A")
+	require.NoError(t, err)
+	mixedData, err := io.ReadAll(mixedGot.Body)
+	require.NoError(t, err)
+	require.Equal(t, normalizeOpenAIRequestLocaleTimezone(ctx, account, mixedBody, "http", "Asia/Tokyo"), mixedData)
+	// A direct request has no prepared metadata and must retain the original fallback.
+	body := localeTestBody([]string{"<environment_context><timezone>Asia/Shanghai</timezone></environment_context>"}, nil)
+	req, err := http.NewRequestWithContext(ctx, "POST", "https://example.com", bytes.NewReader(body))
+	require.NoError(t, err)
+	got, err := BindOpenAIRequestTimezone(req, "proxy-B")
+	require.NoError(t, err)
+	data, err := io.ReadAll(got.Body)
+	require.NoError(t, err)
+	require.Contains(t, string(data), "Asia/Tokyo")
+}
+
+func BenchmarkTimezonePreparedBody(b *testing.B) {
+	probe := &egressTimezoneProber{probe: func(_ context.Context, proxy string) (*ProxyExitInfo, int64, error) {
+		zone := "Asia/Tokyo"
+		if proxy == "switch" {
+			zone = "America/New_York"
+		}
+		return &ProxyExitInfo{IP: "203.0.113.7", Timezone: zone}, 0, nil
+	}}
+	svc := timezoneAutoService(true, true, probe)
+	account := &Account{ID: 1, Platform: PlatformOpenAI}
+	baseContext := svc.withRequestTimezoneEgress(context.Background(), account)
+	for _, size := range []int{1331200, 3145728} {
+		padding := strings.Repeat("x", size)
+		bodies := map[string][]byte{
+			"no_targets":      []byte(`{"input":"` + padding + `"}`),
+			"matching_target": localeTestBody([]string{"<environment_context><timezone>Asia/Tokyo</timezone></environment_context>", padding}, nil),
+			"proxy_switch":    localeTestBody([]string{"<environment_context><timezone>Asia/Shanghai</timezone></environment_context>", padding}, nil),
+		}
+		for name, body := range bodies {
+			b.Run(fmt.Sprintf("%d/%s", size, name), func(b *testing.B) {
+				ctx := svc.withPreparedRequestTimezoneBody(baseContext, account, body)
+				proxy := "proxy-a"
+				if name == "proxy_switch" {
+					proxy = "switch"
+				}
+				b.ReportAllocs()
+				b.SetBytes(int64(len(body)))
+				for i := 0; i < b.N; i++ {
+					req, err := http.NewRequestWithContext(ctx, http.MethodPost, "https://example.com", bytes.NewReader(body))
+					if err != nil {
+						b.Fatal(err)
+					}
+					bound, err := BindOpenAIRequestTimezone(req, proxy)
+					if err != nil {
+						b.Fatal(err)
+					}
+					_, _ = io.Copy(io.Discard, bound.Body)
+					_ = bound.Body.Close()
+				}
+			})
+		}
+	}
+}
+
 func TestRequestTimezoneEgressModesAndSwitch(t *testing.T) {
 	original := localeTestBody([]string{"<environment_context><current_date>2001-01-01</current_date><timezone>Asia/Shanghai</timezone></environment_context>", "ordinary Asia/Shanghai"}, nil)
 	for _, tc := range []struct {
