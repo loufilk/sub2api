@@ -107,13 +107,14 @@ func (s *OpenAIGatewayService) ForwardAsChatCompletions(
 		account = view
 	}
 
-	admittedCtx, admissionErr := s.beginPriorityLatencyTurn(ctx, c, account, gjson.GetBytes(body, "model").String())
+	reqModel := gjson.GetBytes(body, "model").String()
+	admittedCtx, admissionErr := s.beginPriorityLatencyTurn(ctx, c, account, reqModel)
 	if admissionErr != nil {
 		return nil, admissionErr
 	}
 	ctx = admittedCtx
 	ctx = WithObservationRequestEffort(ctx, body)
-	ctx, errorScope := withPriorityAttemptScope(ctx, gjson.GetBytes(body, "model").String(), "/v1/chat/completions")
+	ctx, errorScope := withPriorityAttemptScope(ctx, reqModel, "/v1/chat/completions")
 	meterCtx, finish, err := s.beginRegionalMeter(ctx, c, account, body)
 	if err != nil {
 		return nil, err
@@ -121,7 +122,7 @@ func (s *OpenAIGatewayService) ForwardAsChatCompletions(
 	if regionalMeterAttemptFrom(meterCtx) != nil && c.Request != nil {
 		c.Request = c.Request.WithContext(meterCtx)
 	}
-	result, err := s.forwardAsChatCompletions(meterCtx, c, account, body, promptCacheKey, defaultMappedModel, false)
+	result, err := s.forwardChatWithModel(meterCtx, c, account, body, reqModel, promptCacheKey, defaultMappedModel, false)
 	if result != nil && c != nil {
 		result.AuthConnectionID = c.GetString("openai_auth_connection_id")
 	}
@@ -140,11 +141,18 @@ func (s *OpenAIGatewayService) forwardAsChatCompletions(
 	defaultMappedModel string,
 	compatPromptCacheTenantIsolated bool,
 ) (result *OpenAIForwardResult, resultErr error) {
+	return s.forwardChatWithModel(ctx, c, account, body, gjson.GetBytes(body, "model").String(), promptCacheKey, defaultMappedModel, compatPromptCacheTenantIsolated)
+}
+
+func (s *OpenAIGatewayService) forwardChatWithModel(
+	ctx context.Context, c *gin.Context, account *Account, body []byte,
+	reqModel, promptCacheKey, defaultMappedModel string, compatPromptCacheTenantIsolated bool,
+) (result *OpenAIForwardResult, resultErr error) {
 	latest, admissionErr := s.admitOpenAITurn(
 		context.WithoutCancel(ctx),
 		c,
 		account,
-		gjson.GetBytes(body, "model").String(),
+		reqModel,
 	)
 	if admissionErr != nil {
 		if !agentIdentityTaskRecoveryWasTried(ctx) {
@@ -152,7 +160,7 @@ func (s *OpenAIGatewayService) forwardAsChatCompletions(
 		}
 		return nil, admissionErr
 	}
-	account = openAIAccountForModelProtocol(latest, gjson.GetBytes(body, "model").String())
+	account = openAIAccountForModelProtocol(latest, reqModel)
 	// Alias normalization must follow the payload shape: Responses-shaped
 	// Chat requests may bypass the typed converter and go straight upstream.
 	isResponsesShape := chatUsesResponsesShape(body)
@@ -265,7 +273,7 @@ func (s *OpenAIGatewayService) forwardAsChatCompletions(
 	if account.Platform == PlatformKimi {
 		parseMode = "kimi"
 	}
-	chatReqPtr, bodySeedParts, parseErr := cachedChatRequest(ctx, c, body, parseMode)
+	entry, parseErr := directChatRequest(c, body, parseMode)
 	if parseErr != nil {
 		message := "Failed to parse request body"
 		if account.Platform == PlatformKimi {
@@ -273,7 +281,7 @@ func (s *OpenAIGatewayService) forwardAsChatCompletions(
 		}
 		return nil, rejectGatewayRequest(c, writeChatCompletionsError, message, fmt.Errorf("parse chat completions request: %w", parseErr))
 	}
-	chatReq := *chatReqPtr
+	chatReq := entry.request
 	originalModel := chatReq.Model
 	clientStream := chatReq.Stream
 
@@ -288,7 +296,7 @@ func (s *OpenAIGatewayService) forwardAsChatCompletions(
 	promptCacheKey = strings.TrimSpace(promptCacheKey)
 	compatPromptCacheInjected := false
 	if promptCacheKey == "" && !isResponsesShape && (account.UsesOpenAICodexProtocol() || account.IsOpenAIApiKey()) && shouldAutoInjectPromptCacheKeyForCompat(upstreamModel) {
-		promptCacheKey = deriveCompatPromptCacheKeyWithSeeds(&chatReq, upstreamModel, bodySeedParts)
+		promptCacheKey = entry.compatKey(upstreamModel)
 		compatPromptCacheInjected = promptCacheKey != ""
 		if compatPromptCacheInjected && account.IsOpenAIApiKey() {
 			promptCacheKey = isolateOpenAISessionID(getAPIKeyIDFromContext(c), promptCacheKey)
@@ -346,6 +354,14 @@ func (s *OpenAIGatewayService) forwardAsChatCompletions(
 		// Normal path: convert Chat Completions → Responses.
 		// ChatCompletionsToResponses always sets Stream=true (upstream always streams).
 		chatReq.Model = upstreamModel
+		var transform directChatTransform
+		oauth := account.UsesOpenAICodexProtocol()
+		if oauth || (account.IsOpenAIApiKey() && openai.IsGPT61SolModelSpelling(upstreamModel)) {
+			transform, err = prepareDirectChat(&chatReq, oauth)
+			if err != nil {
+				return nil, rejectGatewayRequest(c, writeChatCompletionsError, err.Error(), err)
+			}
+		}
 		responsesReq, err = chatCompletionsToResponses(s.cfg, &chatReq)
 		if err == nil && supportsDeepSeekFileIDs(account) {
 			err = apicompat.PreserveChatToolFileIDs(&chatReq, responsesReq, false)
@@ -353,15 +369,25 @@ func (s *OpenAIGatewayService) forwardAsChatCompletions(
 		if err != nil {
 			return nil, rejectGatewayRequest(c, writeChatCompletionsError, err.Error(), fmt.Errorf("convert chat completions to responses: %w", err))
 		}
-		responsesReq.Model = upstreamModel
-		normalizeResponsesRequestServiceTier(responsesReq)
-		responsesBody, err = json.Marshal(responsesReq)
+		wire, err := s.directChatWire(ctx, c, account, responsesReq, promptCacheKey, transform)
+		if err != nil {
+			c.JSON(http.StatusBadRequest, gin.H{"error": gin.H{"type": "invalid_request_error", "message": err.Error()}})
+			return nil, err
+		}
+		upstreamModel = responsesReq.Model
+		SetOpsUpstreamModel(c, upstreamModel)
+		if err := s.applyDirectChatPolicy(ctx, account, responsesReq); err != nil {
+			MarkOpsClientBusinessLimited(c, OpsClientBusinessLimitedReasonLocalPolicyDenied)
+			writeChatCompletionsError(c, http.StatusForbidden, "permission_error", err.Error())
+			return nil, err
+		}
+		clampDirectChatOllamaOutputTokens(account, responsesReq)
+		rawInput := responsesReq.Input
+		responsesReq.Input = nil
+		responsesBody, err = marshalDirectChatWire(wire, rawInput, true)
 		if err != nil {
 			return nil, fmt.Errorf("marshal responses request: %w", err)
 		}
-		// responsesReq lives until billing after the stream; only its scalar
-		// fields are read from here on, so drop the body-sized input.
-		responsesReq.Input = nil
 	}
 
 	logFields := []zap.Field{
@@ -380,106 +406,81 @@ func (s *OpenAIGatewayService) forwardAsChatCompletions(
 	}
 	logger.L().Debug("openai chat_completions: model mapping applied", logFields...)
 
-	if account.UsesOpenAICodexProtocol() {
-		var reqBody map[string]any
-		if err := json.Unmarshal(responsesBody, &reqBody); err != nil {
-			return nil, fmt.Errorf("unmarshal for codex transform: %w", err)
-		}
-		isJSONObjectFormat := strings.EqualFold(strings.TrimSpace(gjson.GetBytes(responsesBody, "text.format.type").String()), "json_object")
-		if !isResponsesShape && openai.GPT62ModelID(upstreamModel) != "" {
-			preserveGPT62ChatSystemPrefix(reqBody)
-		}
-		codexResult := applyCodexOAuthTransformWithOptions(reqBody, codexOAuthTransformOptions{
-			SkipDefaultInstructions:             !isResponsesShape,
-			OmitPromotedSystemMessagesFromInput: !isResponsesShape && !isJSONObjectFormat,
-		})
-		if codexResult.Error != nil {
-			c.JSON(http.StatusBadRequest, gin.H{"error": gin.H{"type": "invalid_request_error", "message": codexResult.Error.Error()}})
-			return nil, codexResult.Error
-		}
-		setCodexToolNameReverse(c, codexResult.ToolNameReverse)
-		if !isResponsesShape {
-			ensureCodexOAuthInstructionsField(reqBody)
-		}
-		if codexResult.NormalizedModel != "" {
-			upstreamModel = codexResult.NormalizedModel
-		}
-		if codexResult.PromptCacheKey != "" {
-			promptCacheKey = codexResult.PromptCacheKey
-		} else if promptCacheKey != "" {
-			reqBody["prompt_cache_key"] = promptCacheKey
-		}
-		s.applyCodexAccountIdentityOrHarvestPinMap(ctx, account, codexAccountIdentitySource(c, account), getAPIKeyIDFromContext(c), upstreamModel, reqBody, codexClientSessionID(c))
-		responsesBody, err = json.Marshal(reqBody)
-		if err != nil {
-			return nil, fmt.Errorf("remarshal after codex transform: %w", err)
-		}
-	} else if !isResponsesShape && account.IsOpenAIApiKey() && openai.IsGPT61SolModelSpelling(upstreamModel) {
-		// A Responses supplier may fill an empty instructions field even when
-		// the Chat caller supplied a system message. Promote that caller-owned
-		// text just as on the OAuth bridge, without inventing a default prompt.
-		var reqBody map[string]any
-		if err := json.Unmarshal(responsesBody, &reqBody); err != nil {
-			return nil, fmt.Errorf("unmarshal sol instructions bridge: %w", err)
-		}
-		isJSONObjectFormat := strings.EqualFold(strings.TrimSpace(gjson.GetBytes(responsesBody, "text.format.type").String()), "json_object")
-		extractSystemMessagesFromInput(reqBody, !isJSONObjectFormat)
-		ensureCodexOAuthInstructionsField(reqBody)
-		responsesBody, err = json.Marshal(reqBody)
-		if err != nil {
-			return nil, fmt.Errorf("marshal sol instructions bridge: %w", err)
-		}
-	}
-	// Codex transforms may normalize the model after the initial mapping pass;
-	// record the final slug immediately before policy/auth/upstream dispatch.
-	SetOpsUpstreamModel(c, upstreamModel)
-
-	if account.Type == AccountTypeAPIKey {
-		if trimmedKey := strings.TrimSpace(promptCacheKey); trimmedKey != "" {
-			responsesBody, err = injectPromptCacheKey(responsesBody, trimmedKey)
+	if isResponsesShape {
+		if account.UsesOpenAICodexProtocol() {
+			var reqBody map[string]any
+			if err := json.Unmarshal(responsesBody, &reqBody); err != nil {
+				return nil, fmt.Errorf("unmarshal for codex transform: %w", err)
+			}
+			codexResult := applyCodexOAuthTransformWithOptions(reqBody, codexOAuthTransformOptions{})
+			if codexResult.Error != nil {
+				c.JSON(http.StatusBadRequest, gin.H{"error": gin.H{"type": "invalid_request_error", "message": codexResult.Error.Error()}})
+				return nil, codexResult.Error
+			}
+			setCodexToolNameReverse(c, codexResult.ToolNameReverse)
+			if codexResult.NormalizedModel != "" {
+				upstreamModel = codexResult.NormalizedModel
+			}
+			if codexResult.PromptCacheKey != "" {
+				promptCacheKey = codexResult.PromptCacheKey
+			} else if promptCacheKey != "" {
+				reqBody["prompt_cache_key"] = promptCacheKey
+			}
+			s.applyCodexAccountIdentityOrHarvestPinMap(ctx, account, codexAccountIdentitySource(c, account), getAPIKeyIDFromContext(c), upstreamModel, reqBody, codexClientSessionID(c))
+			responsesBody, err = json.Marshal(reqBody)
 			if err != nil {
-				return nil, fmt.Errorf("inject prompt cache key: %w", err)
+				return nil, fmt.Errorf("remarshal after codex transform: %w", err)
 			}
 		}
-	}
+		// Codex transforms may normalize the model after the initial mapping pass;
+		// record the final slug immediately before policy/auth/upstream dispatch.
+		SetOpsUpstreamModel(c, upstreamModel)
 
-	// 4b. Apply post-mapping GPT-6.3 Persistent ceiling, sampling cleanup, and OpenAI fast policy.
-	if cappedBody, changed, policyErr := enforceOpenAIGPT63PersistentCeilingFromContext(ctx, account, upstreamModel, responsesBody); policyErr != nil {
-		if IsReasoningEffortPolicyDenied(policyErr) {
-			MarkOpsClientBusinessLimited(c, OpsClientBusinessLimitedReasonLocalPolicyDenied)
-			writeChatCompletionsError(c, http.StatusForbidden, "permission_error", policyErr.Error())
+		if account.Type == AccountTypeAPIKey {
+			if trimmedKey := strings.TrimSpace(promptCacheKey); trimmedKey != "" {
+				responsesBody, err = injectPromptCacheKey(responsesBody, trimmedKey)
+				if err != nil {
+					return nil, fmt.Errorf("inject prompt cache key: %w", err)
+				}
+			}
 		}
-		return nil, policyErr
-	} else if changed {
-		responsesBody = cappedBody
-		if responsesReq != nil && responsesReq.Reasoning != nil {
-			responsesReq.Reasoning.Effort = gjson.GetBytes(responsesBody, "reasoning.effort").String()
+
+		// 4b. Apply post-mapping GPT-6.3 Persistent ceiling, sampling cleanup, and OpenAI fast policy.
+		if cappedBody, changed, policyErr := enforceOpenAIGPT63PersistentCeilingFromContext(ctx, account, upstreamModel, responsesBody); policyErr != nil {
+			if IsReasoningEffortPolicyDenied(policyErr) {
+				MarkOpsClientBusinessLimited(c, OpsClientBusinessLimitedReasonLocalPolicyDenied)
+				writeChatCompletionsError(c, http.StatusForbidden, "permission_error", policyErr.Error())
+			}
+			return nil, policyErr
+		} else if changed {
+			responsesBody = cappedBody
+			if responsesReq != nil && responsesReq.Reasoning != nil {
+				responsesReq.Reasoning.Effort = gjson.GetBytes(responsesBody, "reasoning.effort").String()
+			}
 		}
-	}
-	responsesBody, _, err = normalizeGPT6ResponsesSampling(responsesBody, upstreamModel)
-	if err != nil {
-		return nil, err
-	}
-	updatedBody, policyErr := s.applyOpenAIFastPolicyToBody(ctx, account, upstreamModel, responsesBody)
-	if policyErr != nil {
-		var blocked *OpenAIFastBlockedError
-		if errors.As(policyErr, &blocked) {
-			MarkOpsClientBusinessLimited(c, OpsClientBusinessLimitedReasonLocalPolicyDenied)
-			writeChatCompletionsError(c, http.StatusForbidden, "permission_error", blocked.Message)
+		responsesBody, _, err = normalizeGPT6ResponsesSampling(responsesBody, upstreamModel)
+		if err != nil {
+			return nil, err
 		}
-		return nil, policyErr
+		updatedBody, policyErr := s.applyOpenAIFastPolicyToBody(ctx, account, upstreamModel, responsesBody)
+		if policyErr != nil {
+			var blocked *OpenAIFastBlockedError
+			if errors.As(policyErr, &blocked) {
+				MarkOpsClientBusinessLimited(c, OpsClientBusinessLimitedReasonLocalPolicyDenied)
+				writeChatCompletionsError(c, http.StatusForbidden, "permission_error", blocked.Message)
+			}
+			return nil, policyErr
+		}
+		responsesBody = updatedBody
+		responsesReq.ServiceTier = normalizedOpenAIServiceTierValue(gjson.GetBytes(responsesBody, "service_tier").String())
 	}
-	responsesBody = updatedBody
-	responsesReq.ServiceTier = normalizedOpenAIServiceTierValue(gjson.GetBytes(responsesBody, "service_tier").String())
 	if err := s.checkAPIKeyLongContextBeforeSend(ctx, c, responsesBody, upstreamModel); err != nil {
 		return nil, err
 	}
 
-	// Ollama Cloud 原生 Responses 出站 clamp：与 /v1/responses 入站路径（Forward）同一
-	// 判据（实际 Responses 上游为 ollama.com + 映射后的出站模型为 DeepSeek 系），在此
-	// 转换路径（Chat Completions 入站 → Responses 出站）独立补齐，模型映射与服务层
-	// 改写全部完成后、构建上游请求前最后一次改写 body。
-	responsesBody = ollamaCloudClampResponsesMaxOutputTokensBody(account, upstreamModel, responsesBody)
+	if isResponsesShape {
+		responsesBody = ollamaCloudClampResponsesMaxOutputTokensBody(account, upstreamModel, responsesBody)
+	}
 
 	// 5. Get access token
 	if account.gatewayProtocolSource != nil {
@@ -547,7 +548,7 @@ func (s *OpenAIGatewayService) forwardAsChatCompletions(
 			if err := s.recoverAgentIdentityTask(ctx, account, expectedTaskID); err != nil {
 				return nil, fmt.Errorf("agent identity task recovery failed: %w", err)
 			}
-			return s.forwardAsChatCompletions(markAgentIdentityTaskRecoveryTried(ctx), c, account, body, promptCacheKey, defaultMappedModel, compatPromptCacheTenantIsolated)
+			return s.forwardChatWithModel(markAgentIdentityTaskRecoveryTried(ctx), c, account, body, reqModel, promptCacheKey, defaultMappedModel, compatPromptCacheTenantIsolated)
 		}
 		if account.Type == AccountTypeAPIKey &&
 			!account.routesByModel() &&
@@ -611,8 +612,8 @@ func (s *OpenAIGatewayService) forwardAsChatCompletions(
 	// 计费 tier 优先采用上游回显值；上游未回显时回退到最终出站 body（经过
 	// fast policy filter/force 之后）里的 tier，policy filter 删掉字段后不再
 	// 按原请求 Fast 计费。
-	if handleErr == nil && result != nil {
-		if tier := resolvedOpenAIUpstreamServiceTier(c, extractOpenAIServiceTierFromBody(responsesBody)); tier != nil {
+	if handleErr == nil && result != nil && responsesReq != nil {
+		if tier := resolvedOpenAIUpstreamServiceTier(c, normalizeOpenAIServiceTier(responsesReq.ServiceTier)); tier != nil {
 			result.ServiceTier = tier
 		}
 		if responsesReq.Reasoning != nil && responsesReq.Reasoning.Effort != "" {

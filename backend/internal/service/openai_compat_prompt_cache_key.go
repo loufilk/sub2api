@@ -1,10 +1,14 @@
 package service
 
 import (
+	"bytes"
 	"crypto/sha256"
+	"encoding/hex"
 	"encoding/json"
 	"fmt"
 	"strings"
+	"unicode/utf8"
+	"unsafe"
 
 	"github.com/Wei-Shaw/sub2api/internal/pkg/apicompat"
 	"github.com/Wei-Shaw/sub2api/internal/pkg/openai"
@@ -31,11 +35,73 @@ func deriveCompatPromptCacheKey(req *apicompat.ChatCompletionsRequest, mappedMod
 	if req == nil {
 		return ""
 	}
-	return deriveCompatPromptCacheKeyWithSeeds(req, mappedModel, compatBodySeedParts(req))
+	h := sha256.New()
+	writeStringNoCopy(h, "model=")
+	writeStringNoCopy(h, compatSeedModel(req, mappedModel))
+	if req.ReasoningEffort != "" {
+		writeStringNoCopy(h, "|reasoning_effort=")
+		writeStringNoCopy(h, strings.TrimSpace(req.ReasoningEffort))
+	}
+	valid := true
+	writeJSON := func(label string, raw []byte) {
+		if !valid {
+			return
+		}
+		writeStringNoCopy(h, label)
+		v := bytes.Trim(raw, " \t\r\n")
+		if plainCompatSeedString(v) {
+			h.Write(v)
+			return
+		}
+		valid = writeCanonicalSeedJSON(h, unsafe.String(unsafe.SliceData(raw), len(raw)))
+	}
+	if len(req.ToolChoice) > 0 {
+		writeJSON("|tool_choice=", req.ToolChoice)
+	}
+	if len(req.Tools) > 0 {
+		if raw, err := json.Marshal(req.Tools); err == nil {
+			writeJSON("|tools=", raw)
+		}
+	}
+	if len(req.Functions) > 0 {
+		if raw, err := json.Marshal(req.Functions); err == nil {
+			writeJSON("|functions=", raw)
+		}
+	}
+	firstUser := true
+	for i := range req.Messages {
+		msg := &req.Messages[i]
+		switch strings.TrimSpace(msg.Role) {
+		case "system":
+			writeJSON("|system=", msg.Content)
+		case "user":
+			if firstUser {
+				writeJSON("|first_user=", msg.Content)
+				firstUser = false
+			}
+		}
+	}
+	if !valid {
+		// Canonicalization may have written a partial value before declining
+		// duplicate keys or excessive nesting. Restart with the legacy codec.
+		return deriveCompatPromptCacheKeyWithSeeds(req, mappedModel, compatBodySeedParts(req))
+	}
+	var digest [sha256.Size]byte
+	var encoded [sha256.Size * 2]byte
+	h.Sum(digest[:0])
+	hex.Encode(encoded[:], digest[:])
+	// BASE_R0 uses hashSensitiveValueForLog, truncated to eight bytes.
+	return compatPromptCacheKeyPrefix + string(encoded[:16])
 }
 
-func deriveCompatPromptCacheKeyWithSeeds(req *apicompat.ChatCompletionsRequest, mappedModel string, bodyParts []string) string {
+func plainCompatSeedString(v []byte) bool {
+	return len(v) >= 2 && v[0] == '"' && v[len(v)-1] == '"' &&
+		!bytes.Contains(v, []byte(`\u`)) && !bytes.Contains(v, []byte(`\/`)) &&
+		!bytes.ContainsAny(v, "<>&") && !bytes.Contains(v, []byte("\u2028")) &&
+		!bytes.Contains(v, []byte("\u2029")) && utf8.Valid(v)
+}
 
+func compatSeedModel(req *apicompat.ChatCompletionsRequest, mappedModel string) string {
 	normalizedModel := normalizeCodexModel(strings.TrimSpace(mappedModel))
 	if normalizedModel == "" {
 		normalizedModel = normalizeCodexModel(strings.TrimSpace(req.Model))
@@ -44,6 +110,11 @@ func deriveCompatPromptCacheKeyWithSeeds(req *apicompat.ChatCompletionsRequest, 
 		normalizedModel = strings.TrimSpace(req.Model)
 	}
 
+	return normalizedModel
+}
+
+func deriveCompatPromptCacheKeyWithSeeds(req *apicompat.ChatCompletionsRequest, mappedModel string, bodyParts []string) string {
+	normalizedModel := compatSeedModel(req, mappedModel)
 	seedParts := []string{"model=" + normalizedModel}
 	seedParts = append(seedParts, bodyParts...)
 	return compatPromptCacheKeyPrefix + hashSensitiveValueForLog(strings.Join(seedParts, "|"))
@@ -186,6 +257,18 @@ func deriveAnthropicCacheControlPromptCacheKey(req *apicompat.AnthropicRequest) 
 func normalizeCompatSeedJSON(v json.RawMessage) string {
 	if len(v) == 0 {
 		return ""
+	}
+	// Ordinary JSON strings already match encoding/json output. Handle
+	// noncanonical escapes, HTML and line separators with the string codec.
+	if len(v) >= 2 && v[0] == '"' && v[len(v)-1] == '"' {
+		if plainCompatSeedString(v) && json.Valid(v) {
+			return string(v)
+		}
+		var str string
+		if json.Unmarshal(v, &str) == nil {
+			out, _ := json.Marshal(str)
+			return string(out)
+		}
 	}
 	var tmp any
 	if err := json.Unmarshal(v, &tmp); err != nil {
