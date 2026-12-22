@@ -22,6 +22,35 @@ type turnAdmissionRepo struct {
 	reads           int
 }
 
+type combinedTurnAdmissionRepo struct {
+	*turnAdmissionRepo
+	snapshots int
+	snapshot  *OpenAITurnAdmissionSnapshot
+}
+
+func (r *combinedTurnAdmissionRepo) GetOpenAITurnAdmissionSnapshot(context.Context, int64, int64, bool) (*OpenAITurnAdmissionSnapshot, error) {
+	r.snapshots++
+	return r.snapshot, r.err
+}
+
+func TestOpenAITurnAdmissionCombinedReaderAndAIOpsPause(t *testing.T) {
+	selected := ticketTestAccount(9021)
+	selected.GroupIDs = []int64{9}
+	latest := *selected
+	repo := &combinedTurnAdmissionRepo{turnAdmissionRepo: &turnAdmissionRepo{}, snapshot: &OpenAITurnAdmissionSnapshot{Account: &latest, HasAIOps: true}}
+	s := &OpenAIGatewayService{accountRepo: repo}
+	c, _ := gin.CreateTestContext(httptest.NewRecorder())
+	group := int64(9)
+	c.Set("api_key", &APIKey{GroupID: &group})
+	_, err := s.admitOpenAITurn(context.Background(), c, selected, "gpt-6-astra")
+	require.NoError(t, err)
+	require.Equal(t, 1, repo.snapshots)
+	repo.snapshot.AIOpsControl.Paused = true
+	_, err = s.admitOpenAITurn(context.Background(), c, selected, "gpt-6-astra")
+	require.True(t, IsOpenAITurnAdmissionError(err))
+	require.Equal(t, 2, repo.snapshots)
+}
+
 func (r *turnAdmissionRepo) GetOpenAITurnAdmission(context.Context, int64) (*Account, *Account, error) {
 	r.reads++
 	return r.account, r.parent, r.err

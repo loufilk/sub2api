@@ -19,6 +19,7 @@ func (r *accountRepository) GatewayRequestAccount(ctx context.Context, accountID
 // Reuse the caller's transaction when present. Otherwise keep the account,
 // bindings and group policy in one repeatable-read snapshot.
 func withGatewayReadSnapshot[T any](ctx context.Context, r *accountRepository, read func(context.Context, *accountRepository) (T, *service.Group, error)) (T, *service.Group, error) {
+	var zero T
 	tx := dbent.TxFromContext(ctx)
 	if tx == nil {
 		tx, _ = r.sql.(*dbent.Tx)
@@ -27,8 +28,12 @@ func withGatewayReadSnapshot[T any](ctx context.Context, r *accountRepository, r
 		ctx = dbent.NewTxContext(ctx, tx)
 		return read(ctx, r.accountTransactionScope(ctx))
 	}
-	var zero T
-	tx, err := r.client.BeginTx(ctx, &sql.TxOptions{ReadOnly: true, Isolation: sql.LevelRepeatableRead})
+	release, err := r.gatewayAdmission.acquire(ctx)
+	if err != nil {
+		return zero, nil, err
+	}
+	defer release()
+	tx, err = r.client.BeginTx(ctx, &sql.TxOptions{ReadOnly: true, Isolation: sql.LevelRepeatableRead})
 	if err != nil {
 		return zero, nil, err
 	}
@@ -45,7 +50,7 @@ func withGatewayReadSnapshot[T any](ctx context.Context, r *accountRepository, r
 }
 
 func (r *accountRepository) gatewayRequestAccount(ctx context.Context, accountID, groupID int64) (*service.Account, *service.Group, error) {
-	account, err := r.GetByID(ctx, accountID)
+	account, err := r.getOpenAITurnAdmissionAccount(ctx, accountID)
 	if err != nil {
 		return nil, nil, err
 	}

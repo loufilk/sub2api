@@ -4,6 +4,7 @@ import (
 	"context"
 	"database/sql"
 
+	dbent "github.com/Wei-Shaw/sub2api/ent"
 	dbaccount "github.com/Wei-Shaw/sub2api/ent/account"
 	dbaccountgroup "github.com/Wei-Shaw/sub2api/ent/accountgroup"
 	dbproxy "github.com/Wei-Shaw/sub2api/ent/proxy"
@@ -11,6 +12,64 @@ import (
 )
 
 var _ service.OpenAITurnAdmissionReader = (*accountRepository)(nil)
+var _ service.OpenAITurnAdmissionCombinedReader = (*accountRepository)(nil)
+
+func (r *accountRepository) GetOpenAITurnAdmissionSnapshot(ctx context.Context, accountID, groupID int64, includeGroup bool) (*service.OpenAITurnAdmissionSnapshot, error) {
+	tx := dbent.TxFromContext(ctx)
+	if tx == nil {
+		tx, _ = r.sql.(*dbent.Tx)
+	}
+	ownedTx := tx == nil
+	if ownedTx {
+		if !admissionNested(ctx, r) {
+			release, err := r.gatewayAdmission.acquire(ctx)
+			if err != nil {
+				return nil, err
+			}
+			defer release()
+		}
+		var err error
+		tx, err = r.client.BeginTx(ctx, &sql.TxOptions{Isolation: sql.LevelRepeatableRead, ReadOnly: true})
+		if err != nil {
+			return nil, err
+		}
+		defer func() { _ = tx.Rollback() }()
+	}
+	ctx = dbent.NewTxContext(ctx, tx)
+	reader := r.accountTransactionScope(ctx)
+	account, err := reader.getOpenAITurnAdmissionAccount(ctx, accountID)
+	if err != nil {
+		return nil, err
+	}
+	snapshot := &service.OpenAITurnAdmissionSnapshot{Account: account}
+	if account.IsShadow() {
+		snapshot.Parent, err = reader.getOpenAITurnAdmissionAccount(ctx, *account.ParentAccountID)
+		if err != nil {
+			return nil, err
+		}
+	}
+	if includeGroup {
+		g, e := reader.client.Group.Get(ctx, groupID)
+		if e != nil {
+			return nil, translatePersistenceError(e, service.ErrGroupNotFound, nil)
+		}
+		if g.DeletedAt != nil {
+			return nil, service.ErrGroupNotFound
+		}
+		snapshot.LiveGroup = groupEntityToService(g)
+	}
+	controls, err := aiOpsRuntimeWithSQL(ctx, reader.sql, []int64{accountID})
+	if err != nil {
+		return nil, err
+	}
+	snapshot.AIOpsControl, snapshot.HasAIOps = controls[accountID]
+	if ownedTx {
+		if err = tx.Commit(); err != nil {
+			return nil, err
+		}
+	}
+	return snapshot, nil
+}
 
 // GetOpenAITurnAdmission reads only the fields needed to decide whether an
 // already-selected OpenAI account may start another upstream turn. In

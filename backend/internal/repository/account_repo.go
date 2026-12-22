@@ -59,6 +59,7 @@ type accountRepository struct {
 	// ensuring sticky sessions can promptly detect unavailable accounts.
 	schedulerCache       service.SchedulerCache
 	oauth429RoutingModel *atomic.Pointer[string]
+	gatewayAdmission *gatewaySQLAdmissionGuard
 }
 
 var schedulerNeutralExtraKeyPrefixes = []string{
@@ -142,7 +143,7 @@ func NewAdminAccountRepository(client *dbent.Client, sqlDB *sql.DB, schedulerCac
 // newAccountRepositoryWithSQL 是内部构造函数，支持依赖注入 SQL 执行器。
 // 这种设计便于单元测试时注入 mock 对象。
 func newAccountRepositoryWithSQL(client *dbent.Client, sqlq sqlExecutor, schedulerCache service.SchedulerCache) *accountRepository {
-	return &accountRepository{client: client, sql: sqlq, schedulerCache: schedulerCache, oauth429RoutingModel: new(atomic.Pointer[string])}
+	return &accountRepository{client: client, sql: sqlq, schedulerCache: schedulerCache, oauth429RoutingModel: new(atomic.Pointer[string]), gatewayAdmission: newGatewaySQLAdmissionGuard(sqlq)}
 }
 
 func (r *accountRepository) Create(ctx context.Context, account *service.Account) error {

@@ -21,6 +21,19 @@ type OpenAITurnAdmissionReader interface {
 	GetOpenAITurnAdmission(context.Context, int64) (*Account, *Account, error)
 }
 
+// OpenAITurnAdmissionSnapshot carries all primary-database state used by a turn admission.
+type OpenAITurnAdmissionSnapshot struct {
+	Account      *Account
+	Parent       *Account
+	LiveGroup    *Group
+	AIOpsControl AIOpsRuntime
+	HasAIOps     bool
+}
+
+type OpenAITurnAdmissionCombinedReader interface {
+	GetOpenAITurnAdmissionSnapshot(context.Context, int64, int64, bool) (*OpenAITurnAdmissionSnapshot, error)
+}
+
 // OpenAITurnAdmissionError is a local, PRE-SEND rejection, not an upstream
 // failure. In particular it must not update account/proxy health or cooldown.
 type OpenAITurnAdmissionError struct {
@@ -273,6 +286,8 @@ func (s *OpenAIGatewayService) latestOpenAITurnAccountForGroup(
 	}
 	latest := selected
 	var parent *Account
+	var combinedSnapshot *OpenAITurnAdmissionSnapshot
+	combinedUsed := false
 	authoritativeRead := false
 	if s.schedulerSnapshot != nil && s.schedulerSnapshot.localSnapshotReader != nil {
 		// A regional reader is authoritative for every pre-send recheck. Its TTL
@@ -294,7 +309,27 @@ func (s *OpenAIGatewayService) latestOpenAITurnAccountForGroup(
 		}
 		authoritativeRead = true
 	} else {
-		if ttl := s.openAITurnAdmissionCacheTTL(); ttl > 0 && !gatewayView {
+		if s.accountRepo != nil && !authoritativeRead {
+			if combined, ok := s.accountRepo.(OpenAITurnAdmissionCombinedReader); ok {
+				readCtx, cancel := context.WithTimeout(ctx, 3*time.Second)
+				var err error
+				groupForSnapshot := int64(0)
+				if gatewayView {
+					groupForSnapshot = groupID
+				}
+				combinedSnapshot, err = combined.GetOpenAITurnAdmissionSnapshot(readCtx, selected.ID, groupForSnapshot, gatewayView)
+				cancel()
+				if err != nil || combinedSnapshot == nil || combinedSnapshot.Account == nil || combinedSnapshot.Account.ID != selected.ID {
+					return nil, denyOpenAITurn("latest_state_unavailable")
+				}
+				latest, parent = combinedSnapshot.Account, combinedSnapshot.Parent
+				authoritativeRead, combinedUsed = true, true
+				if combinedSnapshot.HasAIOps && combinedSnapshot.AIOpsControl.Paused {
+					return nil, denyOpenAITurn("account_ineligible")
+				}
+			}
+		}
+		if ttl := s.openAITurnAdmissionCacheTTL(); ttl > 0 && !gatewayView && !combinedUsed {
 			if cached, cachedParent, ok := s.openAITurnAdmissionCache.load(selected.ID, ttl); ok {
 				latest, parent, authoritativeRead = cached, cachedParent, true
 			}
@@ -337,7 +372,7 @@ func (s *OpenAIGatewayService) latestOpenAITurnAccountForGroup(
 	// Independent AI pauses must be checked at the final send boundary as well
 	// as slot acquisition. The normal account admission cache cannot grant
 	// permission after an AI control transaction paused the selected account.
-	if s != nil && s.accountRepo != nil && (s.schedulerSnapshot == nil || s.schedulerSnapshot.localSnapshotReader == nil) {
+	if s != nil && s.accountRepo != nil && !combinedUsed && (s.schedulerSnapshot == nil || s.schedulerSnapshot.localSnapshotReader == nil) {
 		if guard, ok := s.accountRepo.(interface {
 			AIOpsRuntime(context.Context, []int64) (map[int64]AIOpsRuntime, error)
 		}); ok {
@@ -365,9 +400,15 @@ func (s *OpenAIGatewayService) latestOpenAITurnAccountForGroup(
 		if group == nil || (enforceGroup && group.ID != groupID) {
 			return nil, denyOpenAITurn("group_membership_changed")
 		}
-		current, liveGroup, err := reader.GatewayRequestAccount(ctx, selected.ID, group.ID)
-		if err != nil {
-			return nil, &OpenAITurnAdmissionError{Reason: "latest_state_unavailable", cause: err}
+		current, liveGroup := latest, (*Group)(nil)
+		if combinedUsed {
+			liveGroup = combinedSnapshot.LiveGroup
+		} else {
+			var err error
+			current, liveGroup, err = reader.GatewayRequestAccount(ctx, selected.ID, group.ID)
+			if err != nil {
+				return nil, &OpenAITurnAdmissionError{Reason: "latest_state_unavailable", cause: err}
+			}
 		}
 		if _, err := gatewayProtocolAccountFromSnapshot(ctx, selected, current, liveGroup, "openai", gatewayModel); err != nil {
 			return nil, &OpenAITurnAdmissionError{Reason: "account_ineligible", cause: err}

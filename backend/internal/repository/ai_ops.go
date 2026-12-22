@@ -973,11 +973,15 @@ func (r *accountRepository) ListAIOpsActions(ctx context.Context) ([]service.AIO
 func (r *accountRepository) AIOpsRuntime(ctx context.Context, ids []int64) (map[int64]service.AIOpsRuntime, error) {
 	ctx, cancel := context.WithTimeout(ctx, 2*time.Second)
 	defer cancel()
+	return aiOpsRuntimeWithSQL(ctx, r.sql, ids)
+}
+
+func aiOpsRuntimeWithSQL(ctx context.Context, db sqlExecutor, ids []int64) (map[int64]service.AIOpsRuntime, error) {
 	out := map[int64]service.AIOpsRuntime{}
 	if len(ids) == 0 {
 		return out, nil
 	}
-	rows, err := r.sql.QueryContext(ctx, `SELECT a.id,a.concurrency,a.load_factor,a.ai_ops_revision,COALESCE(c.ai_paused,false) FROM accounts a LEFT JOIN ai_ops_controls c ON c.account_id=a.id WHERE a.id=ANY($1) AND a.deleted_at IS NULL`, pq.Array(ids))
+	rows, err := db.QueryContext(ctx, `SELECT a.id,a.concurrency,a.load_factor,a.ai_ops_revision,COALESCE(c.ai_paused,false) FROM accounts a LEFT JOIN ai_ops_controls c ON c.account_id=a.id WHERE a.id=ANY($1) AND a.deleted_at IS NULL`, pq.Array(ids))
 	if err != nil {
 		return nil, err
 	}
