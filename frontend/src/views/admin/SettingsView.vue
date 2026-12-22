@@ -87,6 +87,12 @@
                 />
                 <NewFeatureBadge
                   v-if="tab.key === 'gateway'"
+                  :notice-id="NEW_FEATURE_NOTICES.openaiSameUserContinuation"
+                  :user-id="authStore.user?.id"
+                  class="settings-tab-badge"
+                />
+                <NewFeatureBadge
+                  v-if="tab.key === 'gateway'"
                   :notice-id="NEW_FEATURE_NOTICES.deepSeekSearch"
                   :user-id="authStore.user?.id"
                   class="settings-tab-badge"
@@ -1840,6 +1846,7 @@
                 </div>
                 <Toggle
                   v-model="form.totp_enabled"
+                  data-testid="totp-toggle"
                   :disabled="!form.totp_encryption_key_configured"
                 />
               </div>
@@ -1915,7 +1922,7 @@
                     {{ t("admin.settings.security.stepUpHint") }}
                   </p>
                 </div>
-                <Toggle v-model="form.step_up_enabled" />
+                <Toggle v-model="form.step_up_enabled" data-testid="step-up-toggle" />
               </div>
 
               <!-- 会话 IP/UA 绑定 -->
@@ -5694,6 +5701,7 @@
 
               <EncryptedHistory409Settings
                 v-model="form.openai_409_omit_encrypted_history_enabled"
+                v-model:same-user="form.openai_same_user_continuation_enabled"
                 :user-id="authStore.user?.id"
               />
               <EncryptedHistory400Settings
@@ -6306,6 +6314,7 @@
                     class="text-sm font-medium text-gray-700 dark:text-gray-300"
                   >
                     {{ t("admin.settings.webSearchEmulation.providers") }}
+                    <NewFeatureBadge :notice-id="NEW_FEATURE_NOTICES.searchApiProvider" :user-id="authStore.user?.id" />
                   </label>
                   <button
                     type="button"
@@ -6355,6 +6364,7 @@
                           { value: 'tavily', label: 'Tavily' },
                           { value: 'deepseek', label: 'DeepSeek' },
                           { value: 'exa', label: 'Exa' },
+                          { value: 'searchapi', label: 'SearchApi' },
                         ]"
                         class="w-36"
                         @click.stop
@@ -7994,6 +8004,7 @@
                 {{ t('admin.settings.features.pelicanShowcase.movedLink') }}
                 <span aria-hidden="true">→</span>
               </router-link>
+              <NewFeatureBadge :notice-id="NEW_FEATURE_NOTICES.pelicanSelfTests" :user-id="authStore.user?.id" class="ml-2" />
             </p>
           </div>
         </div>
@@ -11094,6 +11105,7 @@ const form = reactive<SettingsForm>({
   grok_default_base_url_mode: "cli",
   grok_video_source_url_enabled: false,
   openai_409_omit_encrypted_history_enabled: false,
+  openai_same_user_continuation_enabled: false,
   openai_400_omit_encrypted_history_enabled: false,
   // Identity patch (Claude -> Gemini)
   enable_identity_patch: true,
@@ -12198,6 +12210,22 @@ const claudeSyncedVersionLabel = computed(() => {
   });
 });
 
+// Other tabs can save this form too. Only send a security switch if the
+// operator changed it since the last successful load or save in this view.
+const securitySwitchKeys = [
+  "totp_enabled",
+  "passkey_enabled",
+  "session_binding_enabled",
+  "step_up_enabled",
+] as const;
+const savedSecuritySwitches = new Map<(typeof securitySwitchKeys)[number], boolean>();
+
+function rememberSecuritySwitches() {
+  for (const key of securitySwitchKeys) {
+    savedSecuritySwitches.set(key, form[key]);
+  }
+}
+
 async function loadSettings() {
   loading.value = true;
   loadFailed.value = false;
@@ -12390,6 +12418,8 @@ async function loadSettings() {
         }));
       openaiFastPolicyLoaded.value = true;
     }
+
+    rememberSecuritySwitches();
 
     // Load web search emulation config separately
     await loadWebSearchConfig();
@@ -12711,10 +12741,6 @@ async function saveSettings() {
       promo_code_enabled: form.promo_code_enabled,
       invitation_code_enabled: form.invitation_code_enabled,
       password_reset_enabled: form.password_reset_enabled,
-      totp_enabled: form.totp_enabled,
-      passkey_enabled: form.passkey_enabled,
-      session_binding_enabled: form.session_binding_enabled,
-      step_up_enabled: form.step_up_enabled,
       // 清空数字框时 v-model.number 会得到空串，后端 int 字段解析空串会 400 拒绝整次保存；
       // 空/非法值回退默认 180（与后端 parseAuditLogRetentionDays("") 语义一致，0 仍表示永久保留）。
       audit_log_retention_days: Number.isFinite(form.audit_log_retention_days)
@@ -12888,6 +12914,7 @@ async function saveSettings() {
       grok_default_base_url_mode: form.grok_default_base_url_mode,
       grok_video_source_url_enabled: form.grok_video_source_url_enabled,
       openai_409_omit_encrypted_history_enabled: form.openai_409_omit_encrypted_history_enabled,
+      openai_same_user_continuation_enabled: form.openai_same_user_continuation_enabled,
       openai_400_omit_encrypted_history_enabled: form.openai_400_omit_encrypted_history_enabled,
       enable_identity_patch: form.enable_identity_patch,
       identity_patch_prompt: form.identity_patch_prompt,
@@ -13138,6 +13165,12 @@ async function saveSettings() {
     );
     appendAuthSourceDefaultsToUpdateRequest(payload, authSourceDefaults);
 
+    for (const [key, saved] of savedSecuritySwitches) {
+      if (form[key] !== saved) {
+        payload[key] = form[key];
+      }
+    }
+
     const updated = await settingsStepUp.run(() =>
       adminAPI.settings.updateSettings(payload),
     );
@@ -13152,6 +13185,7 @@ async function saveSettings() {
       }
     }
     form.smart_ops_hidden_menu_items = [...adminSettingsStore.smartOpsHiddenMenuItems];
+    rememberSecuritySwitches();
     if (updated.openai_oauth_scheduling_rate_multiplier === null) {
       form.openai_oauth_scheduling_rate_multiplier = null;
     }
