@@ -12,9 +12,11 @@ import (
 	"io"
 	"net/http"
 	"strings"
-
-	"github.com/klauspost/compress/zstd"
+	"sync"
 )
+
+var requestBodyChunkPool = sync.Pool{New: func() any { return make([]byte, requestBodyReadMaxInitCap) }}
+var requestGzipReaderPool sync.Pool
 
 const (
 	requestBodyReadInitCap    = 512
@@ -193,7 +195,14 @@ func readRequestBodyWithBudget(req *http.Request, limits ...int64) (result reque
 // Content-Length before the corresponding bytes have arrived.
 func readRequestBodyChunksWithBudget(ctx context.Context, reader io.Reader, initialCapacity int, contentLength int64) (result requestBodyBuffer, err error) {
 	var reserved int64
+	var borrowed [][]byte
 	defer func() {
+		for _, chunk := range borrowed {
+			// A large single chunk transfers ownership to the caller.
+			if len(result.data) == 0 || &result.data[0] != &chunk[0] {
+				requestBodyChunkPool.Put(chunk)
+			}
+		}
 		// Chunks and the EOF probe are temporary once the final buffer is
 		// assembled. On failure there is no result, so refund all allocations.
 		releaseRequestBodyMemory(ctx, reserved-result.charged)
@@ -210,7 +219,13 @@ func readRequestBodyChunksWithBudget(ctx context.Context, reader io.Reader, init
 			return requestBodyBuffer{}, err
 		}
 		reserved += int64(chunkCapacity)
-		chunk := make([]byte, chunkCapacity)
+		var chunk []byte
+		if chunkCapacity == requestBodyReadMaxInitCap && !(total == 0 && contentLength > 0 && contentLength < requestBodyReadMaxInitCap) {
+			chunk = requestBodyChunkPool.Get().([]byte)
+			borrowed = append(borrowed, chunk)
+		} else {
+			chunk = make([]byte, chunkCapacity)
+		}
 		n := 0
 		var err error
 		for n < len(chunk) && err == nil {
@@ -240,7 +255,11 @@ func readRequestBodyChunksWithBudget(ctx context.Context, reader io.Reader, init
 				return requestBodyBuffer{}, nil
 			}
 			if len(chunks) == 1 {
-				return requestBodyBuffer{data: chunks[0], charged: int64(cap(chunks[0]))}, nil
+				part := chunks[0]
+				fromPool := len(borrowed) > 0 && &part[0] == &borrowed[0][0]
+				if !fromPool || len(part) > requestBodyReadMaxInitCap/2 {
+					return requestBodyBuffer{data: part, charged: int64(cap(part))}, nil
+				}
 			}
 			if err := reserveRequestBodyMemory(ctx, int64(total)); err != nil {
 				return requestBodyBuffer{}, err
@@ -309,7 +328,6 @@ func decompressRequestBodyWithBudget(ctx context.Context, encoding string, raw [
 		maxDecodedBytes = limits[0]
 	}
 
-	decoderMaxBytes := maxDecodedBytes
 	if limit, ok := ctx.Value(decodedBodyLimitKey{}).(int64); ok && limit > 0 && limit < maxDecodedBytes {
 		maxDecodedBytes = limit
 	}
@@ -317,25 +335,19 @@ func decompressRequestBodyWithBudget(ctx context.Context, encoding string, raw [
 	var reader io.Reader
 	switch encoding {
 	case "zstd":
-		if err := reserveRequestBodyMemory(ctx, maxRequestZstdWindowSize); err != nil {
-			return requestBodyBuffer{}, err
-		}
-		defer releaseRequestBodyMemory(ctx, maxRequestZstdWindowSize)
-		dec, err := zstd.NewReader(bytes.NewReader(raw),
-			zstd.WithDecoderConcurrency(1),
-			zstd.WithDecoderMaxWindow(maxRequestZstdWindowSize),
-			zstd.WithDecoderMaxMemory(uint64(decoderMaxBytes)))
-		if err != nil {
-			return requestBodyBuffer{}, err
-		}
-		defer dec.Close()
-		reader = dec
+		return decodeZstdRequest(ctx, raw, maxDecodedBytes)
 	case "gzip", "x-gzip":
-		gr, err := gzip.NewReader(bytes.NewReader(raw))
+		gr, _ := requestGzipReaderPool.Get().(*gzip.Reader)
+		var err error
+		if gr != nil {
+			err = gr.Reset(bytes.NewReader(raw))
+		} else {
+			gr, err = gzip.NewReader(bytes.NewReader(raw))
+		}
 		if err != nil {
 			return requestBodyBuffer{}, err
 		}
-		defer func() { _ = gr.Close() }()
+		defer func() { _ = gr.Close(); requestGzipReaderPool.Put(gr) }()
 		reader = gr
 	case "deflate":
 		zr, err := zlib.NewReader(bytes.NewReader(raw))
