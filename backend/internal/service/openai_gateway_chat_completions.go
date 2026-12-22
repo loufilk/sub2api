@@ -385,6 +385,12 @@ func (s *OpenAIGatewayService) forwardChatWithModel(
 		upstreamModel = responsesReq.Model
 		SetOpsUpstreamModel(c, upstreamModel)
 		if err := s.applyDirectChatPolicy(ctx, account, responsesReq); err != nil {
+			// Fused conversion defers message validation, but input errors take precedence.
+			if fused {
+				if _, inputErr := apicompat.AppendChatMessagesResponsesInputJSON(nil, chatReq.Messages, false, false); inputErr != nil {
+					return nil, rejectGatewayRequest(c, writeChatCompletionsError, inputErr.Error(), fmt.Errorf("convert chat completions to responses: %w", inputErr))
+				}
+			}
 			MarkOpsClientBusinessLimited(c, OpsClientBusinessLimitedReasonLocalPolicyDenied)
 			writeChatCompletionsError(c, http.StatusForbidden, "permission_error", err.Error())
 			return nil, err
@@ -522,6 +528,9 @@ func (s *OpenAIGatewayService) forwardChatWithModel(
 		upstreamCtx, cancelUpstream = context.WithCancel(upstreamCtx)
 	}
 	defer cancelUpstream()
+	if responsesReq != nil {
+		upstreamCtx = withOpenAIOutboundWireMeta(upstreamCtx, responsesBody, upstreamModel, responsesReq.ServiceTier, !isResponsesShape)
+	}
 	upstreamReq, err := s.buildUpstreamRequest(upstreamCtx, c, account, responsesBody, token, true, promptCacheKey, false)
 	releaseUpstreamCtx()
 	if err != nil {
