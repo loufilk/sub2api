@@ -3373,25 +3373,37 @@ func usesLegacyOpenAIMaxEffort(model string) bool {
 // validateGPT61CompatRequest validates the converted request after model
 // mapping and reasoning effort policy application.
 func validateGPT61CompatRequest(body []byte, model string) error {
-	if err := validateGPT61RawEffort(body, model); err != nil {
+	if !requiresGPT61EffortValidation(model) {
+		return nil
+	}
+	root := parseRawJSONView(body)
+	if err := validateGPT61EffortView(root, model); err != nil {
 		return err
 	}
-	if gjson.GetBytes(body, "thinking.type").String() == "disabled" {
+	if root.Get("thinking.type").String() == "disabled" {
 		return openai.ValidateGPT61ReasoningEffort(model, "none")
 	}
 	return nil
 }
 
 func validateGPT61RawEffort(body []byte, model string) error {
-	if !openai.IsGPT61SolModelSpelling(model) && !openai.IsGPT61TerraModelSpelling(model) && openai.GPT62ModelID(model) == "" && openai.GPT63ModelID(model) == "" {
+	if !requiresGPT61EffortValidation(model) {
 		return nil
 	}
+	return validateGPT61EffortView(parseRawJSONView(body), model)
+}
+
+func requiresGPT61EffortValidation(model string) bool {
+	return openai.IsGPT61SolModelSpelling(model) || openai.IsGPT61TerraModelSpelling(model) || openai.GPT62ModelID(model) != "" || openai.GPT63ModelID(model) != ""
+}
+
+func validateGPT61EffortView(root gjson.Result, model string) error {
 	for _, path := range []string{"reasoning.effort", "reasoning_effort", "output_config.effort"} {
-		if err := openai.ValidateGPT61ReasoningEffort(model, gjson.GetBytes(body, path).String()); err != nil {
+		if err := openai.ValidateGPT61ReasoningEffort(model, root.Get(path).String()); err != nil {
 			return err
 		}
 	}
-	requestedModel := openai.CanonicalizeOpenAIModelAliasSpelling(gjson.GetBytes(body, "model").String())
+	requestedModel := openai.CanonicalizeOpenAIModelAliasSpelling(root.Get("model").String())
 	for _, effort := range []string{"none", "minimal"} {
 		if strings.HasSuffix(strings.ToLower(requestedModel), "-"+effort) {
 			return openai.ValidateGPT61ReasoningEffort(model, effort)

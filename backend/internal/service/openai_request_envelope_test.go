@@ -5,13 +5,14 @@ import (
 	"strings"
 	"testing"
 
+	"github.com/tidwall/gjson"
 	"github.com/tidwall/sjson"
 )
 
 func TestOpenAIRequestEnvelopeAllocations(t *testing.T) {
 	body := []byte(`{"model":"gpt-5","messages":[{"role":"user","content":"` + strings.Repeat("x", 1370000) + `"}],"stream":true,"reasoning_effort":"high","prompt_cache_key":"cache"}`)
 	var env *OpenAIRequestEnvelope
-	parse := func() { env = ParseOpenAIRequestEnvelopeValidated(body) }
+	parse := func() { env, _ = ParseOpenAIRequestEnvelope(body) }
 	allocs := testing.AllocsPerRun(50, parse)
 	result := testing.Benchmark(func(b *testing.B) {
 		for i := 0; i < b.N; i++ {
@@ -92,5 +93,35 @@ func TestOpenAIRequestEnvelopeMedia(t *testing.T) {
 		if ParseOpenAIRequestEnvelopeValidated([]byte(`{"messages":[` + msg + `]}`)).MessagesPlainTextOnly {
 			t.Fatal(msg)
 		}
+	}
+}
+
+func TestOpenAIRequestEnvelopeFastValidation(t *testing.T) {
+	check := func(s string) {
+		b := []byte(s)
+		if got, want := fastValidJSONBytes(b), gjson.ValidBytes(b); got != want {
+			t.Errorf("%q: got %v, want %v", s, got, want)
+		}
+	}
+	for _, s := range []string{"", " \t\r\n", "{} []", "nullx", "tru", "true false", "[1,]", "[,1]", "[1 2]", `{"a":0,}`, `{"a" 1}`, `{1:2}`, `{"a":[}`,
+		"0", "-0", "01", "-01", "+1", "1.", "-.3", "1e", "1e+", "1E-3", "-12.45e+6", "NaN", "Infinity", `"\q"`, `"\u123x"`, `"\u123"`, "\x0btrue"} {
+		check(s)
+	}
+	sample := []byte(` {"键":[true,false,null,{},[],-0.25E+2,"abcdefghijk\"\\\/\b\f\n\r\t\u00Af😀"]}`)
+	for i := 0; i <= len(sample); i++ {
+		check(string(sample[:i]))
+	}
+	for i := 0; i < 16; i++ {
+		for _, v := range []string{"\x00", "\x1f", "\x7f", "\xff", "\xc0\x80", "\xed\xa0\x80", "\xf0\x90", "é", "😀", `\u0041`, `\"`, `"`} {
+			check(`"` + strings.Repeat("x", i) + v + `abcdefgh"`)
+		}
+	}
+	deep := strings.Repeat("[", 10000) + strings.Repeat("]", 10000)
+	check(deep)
+	if !fastValidJSONBytes([]byte(deep)) || fastValidJSONBytes([]byte("["+deep+"]")) {
+		t.Fatal("incorrect nesting limit")
+	}
+	if n := testing.AllocsPerRun(100, func() { fastValidJSONBytes(sample) }); n != 0 {
+		t.Fatalf("validator allocations: %v", n)
 	}
 }

@@ -33,7 +33,7 @@ func (e *OpenAIRequestEnvelope) MatchesBody(b []byte) bool {
 }
 
 func ParseOpenAIRequestEnvelope(body []byte) (*OpenAIRequestEnvelope, bool) {
-	if len(body) == 0 || !gjson.ValidBytes(body) {
+	if !fastValidJSONBytes(body) {
 		return nil, false
 	}
 	return ParseOpenAIRequestEnvelopeValidated(body), true
@@ -297,4 +297,81 @@ func OpenAIRequestEnvelopeFromGin(c *gin.Context, body []byte) *OpenAIRequestEnv
 		return OpenAIRequestEnvelopeFor(c.Request.Context(), body)
 	}
 	return nil
+}
+
+type envelopeJSONCursor []byte
+
+func fastValidJSONBytes(body []byte) bool {
+	p := envelopeJSONCursor(body)
+	return p.value(0) && skipOpenAIWSJSONSpace(p, 0) == len(p)
+}
+
+func (p *envelopeJSONCursor) take(c byte) bool {
+	*p = (*p)[skipOpenAIWSJSONSpace(*p, 0):]
+	if len(*p) == 0 || (*p)[0] != c {
+		return false
+	}
+	*p = (*p)[1:]
+	return true
+}
+
+func (p *envelopeJSONCursor) value(depth int) bool {
+	var end byte
+	switch {
+	case p.take('"'):
+		return p.stringBody()
+	case p.take('{'):
+		end = '}'
+	case p.take('['):
+		end = ']'
+	default:
+		// Only delegate unquoted scalars so gjson cannot recurse.
+		n := 0
+		for n < len(*p) && !isCanonicalJSONDelimiter((*p)[n]) {
+			n++
+		}
+		token := (*p)[:n]
+		*p = (*p)[n:]
+		return n > 0 && strings.ContainsRune("-0123456789tfn", rune(token[0])) && gjson.ValidBytes(token)
+	}
+	// Match encoding/json's maxNestingDepth of 10,000 to guard against stack exhaustion.
+	if depth >= 10000 {
+		return false
+	}
+	for first := true; !p.take(end); first = false {
+		if !first && !p.take(',') {
+			return false
+		}
+		if end == '}' && !(p.take('"') && p.stringBody() && p.take(':')) {
+			return false
+		}
+		if !p.value(depth + 1) {
+			return false
+		}
+	}
+	return true
+}
+
+func (p *envelopeJSONCursor) stringBody() bool {
+	for b := *p; len(b) > 0; {
+		b = b[openAIResponsesJSONPlainStringRun(b):]
+		if len(b) == 0 {
+			return false
+		}
+		switch c := b[0]; {
+		case c == '"':
+			*p = b[1:]
+			return true
+		case c == '\\' && len(b) >= 2 && strings.ContainsRune(`"\/bfnrt`, rune(b[1])):
+			b = b[2:]
+		case c == '\\' && len(b) >= 6 && b[1] == 'u':
+			if _, ok := parseJSONHex4(b[2:6]); !ok {
+				return false
+			}
+			b = b[6:]
+		default:
+			return false
+		}
+	}
+	return false
 }
