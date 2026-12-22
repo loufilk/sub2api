@@ -47,12 +47,7 @@ func chatCompletionsToResponses(req *ChatCompletionsRequest, minOutputTokens int
 	if err := openai.ValidateGPT61ReasoningEffort(req.Model, effort); err != nil {
 		return nil, err
 	}
-	input, err := convertChatMessagesToResponsesInput(req.Messages, anthropicBridge)
-	if err != nil {
-		return nil, err
-	}
-
-	inputJSON, err := json.Marshal(input)
+	inputJSON, err := buildChatMessagesResponsesInputJSON(req.Messages, anthropicBridge)
 	if err != nil {
 		return nil, err
 	}
@@ -138,6 +133,69 @@ func chatCompletionsToResponses(req *ChatCompletionsRequest, minOutputTokens int
 	}
 
 	return out, nil
+}
+
+// buildChatMessagesResponsesInputJSON assembles the input array directly into
+// one buffer. Plain text turns splice their validated raw JSON string token.
+func buildChatMessagesResponsesInputJSON(msgs []ChatMessage, anthropicCache bool) (json.RawMessage, error) {
+	capHint := 2
+	for _, m := range msgs {
+		capHint += len(m.Content) + 64
+	}
+	b := make([]byte, 0, capHint)
+	b = append(b, '[')
+	legacyIDs := legacyFunctionCallIDs{msgs: msgs}
+	first := true
+	for _, original := range msgs {
+		m := original
+		switch {
+		case m.Role == "assistant" && m.FunctionCall != nil && len(m.ToolCalls) == 0:
+			m.ToolCalls = []ChatToolCall{{ID: legacyIDs.assign(m.FunctionCall.Name), Type: "function", Function: *m.FunctionCall}}
+		case m.Role == "function" && m.ToolCallID == "":
+			m.ToolCallID = legacyIDs.claim(m.Name)
+		}
+		if isPlainChatRole(m.Role) {
+			raw, ok := extractRawJSONStringLiteral(m.Content)
+			if len(m.Content) == 0 {
+				raw, ok = json.RawMessage(`""`), true
+			}
+			if ok {
+				if !first {
+					b = append(b, ',')
+				}
+				first = false
+				b = append(b, `{"type":"message","role":`...)
+				b = append(b, '"')
+				b = append(b, m.Role...)
+				b = append(b, '"')
+				b = append(b, `,"content":`...)
+				b = append(b, raw...)
+				b = append(b, '}')
+				continue
+			}
+		}
+		items, err := chatMessageToResponsesItems(m, anthropicCache)
+		if err != nil {
+			return nil, err
+		}
+		for _, item := range items {
+			raw, err := json.Marshal(item)
+			if err != nil {
+				return nil, err
+			}
+			if !first {
+				b = append(b, ',')
+			}
+			first = false
+			b = append(b, raw...)
+		}
+	}
+	if first {
+		// Match json.Marshal of the original nil item slice.
+		return json.RawMessage("null"), nil
+	}
+	b = append(b, ']')
+	return json.RawMessage(b), nil
 }
 
 // convertChatMessagesToResponsesInput converts the Chat Completions messages
