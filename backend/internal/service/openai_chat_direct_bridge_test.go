@@ -295,3 +295,53 @@ func TestDirectChatOllamaOutputTokenClamp(t *testing.T) {
 		})
 	}
 }
+
+func TestDirectChatFusedInput(t *testing.T) {
+	for _, tc := range []struct {
+		content string
+		trusted bool
+	}{
+		{`"0123456789abcdef世界\n\"\\"`, true},
+		{`"01234567\u0055TC"`, false},
+		{"\"01234567\xff\"", false},
+	} {
+		body := []byte(`{"messages":[{"role":"user","content":` + tc.content + `}]}`)
+		e, err := directChatRequest(nil, body, "standard")
+		require.NoError(t, err)
+		require.Equal(t, tc.trusted, e.plainStringsValidated)
+		full, err := apicompat.ChatCompletionsToResponsesWithMinOutputTokens(&e.request, 0)
+		require.NoError(t, err)
+		want, err := marshalDirectChatWire(directChatHeader{ResponsesRequest: full}, full.Input, true)
+		require.NoError(t, err)
+		header, err := apicompat.ChatCompletionsToResponsesWithoutInput(&e.request, 0)
+		require.NoError(t, err)
+		require.Nil(t, header.Input)
+		encoded, err := json.Marshal(directChatHeader{ResponsesRequest: header})
+		require.NoError(t, err)
+		got, err := marshalDirectChatMessages(encoded, e.request.Messages, false, e.plainStringsValidated)
+		require.NoError(t, err)
+		require.Equal(t, want, got)
+	}
+	for promoted, want := range map[bool]string{false: `{"input":null}`, true: `{"input":[]}`} {
+		got, err := marshalDirectChatMessages([]byte("{}"), nil, promoted, true)
+		require.NoError(t, err)
+		require.Equal(t, want, string(got))
+	}
+}
+
+func TestOpenAIChatDirectBridgeMixedCaseMessages(t *testing.T) {
+	body := []byte(`{"model":"gpt-5.4","Messages":[{"role":"user","content":"hello"}],"input":[]}`)
+	for _, cached := range []bool{false, true} {
+		c := adaptiveProtocolTestContext("/v1/chat/completions", body)
+		if cached {
+			SetOpenAIRequestEnvelope(c, ParseOpenAIRequestEnvelopeValidated(body))
+		}
+		account := rawChatCompletionsTestAccount()
+		account.Credentials["api_protocol"] = APIProtocolResponses
+		upstream := &httpUpstreamRecorder{err: errors.New("stop after capture")}
+		svc := &OpenAIGatewayService{cfg: rawChatCompletionsTestConfig(), httpUpstream: upstream}
+		_, err := svc.ForwardAsChatCompletions(context.Background(), c, account, body, "", "")
+		require.Error(t, err)
+		require.Equal(t, "hello", gjson.GetBytes(upstream.lastBody, "input.0.content").String(), "cached=%t", cached)
+	}
+}

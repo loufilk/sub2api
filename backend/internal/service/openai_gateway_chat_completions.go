@@ -163,7 +163,9 @@ func (s *OpenAIGatewayService) forwardChatWithModel(
 	account = openAIAccountForModelProtocol(latest, reqModel)
 	// Alias normalization must follow the payload shape: Responses-shaped
 	// Chat requests may bypass the typed converter and go straight upstream.
-	isResponsesShape := chatUsesResponsesShape(body)
+	// Envelope keys are case-sensitive, so an absent "messages" may still be "Messages".
+	env := OpenAIRequestEnvelopeFromGin(c, body)
+	isResponsesShape := (env == nil || !env.HasMessages || env.HasInput) && chatUsesResponsesShape(body)
 	effortPath := "reasoning_effort"
 	if isResponsesShape {
 		effortPath = "reasoning.effort"
@@ -362,9 +364,15 @@ func (s *OpenAIGatewayService) forwardChatWithModel(
 				return nil, rejectGatewayRequest(c, writeChatCompletionsError, err.Error(), err)
 			}
 		}
-		responsesReq, err = chatCompletionsToResponses(s.cfg, &chatReq)
-		if err == nil && supportsDeepSeekFileIDs(account) {
-			err = apicompat.PreserveChatToolFileIDs(&chatReq, responsesReq, false)
+		fileIDs := supportsDeepSeekFileIDs(account)
+		fused := !fileIDs && !transform.legacy
+		if fused {
+			responsesReq, err = apicompat.ChatCompletionsToResponsesWithoutInput(&chatReq, configuredMinOutputTokens(s.cfg))
+		} else {
+			responsesReq, err = chatCompletionsToResponses(s.cfg, &chatReq)
+			if err == nil && fileIDs {
+				err = apicompat.PreserveChatToolFileIDs(&chatReq, responsesReq, false)
+			}
 		}
 		if err != nil {
 			return nil, rejectGatewayRequest(c, writeChatCompletionsError, err.Error(), fmt.Errorf("convert chat completions to responses: %w", err))
@@ -384,7 +392,19 @@ func (s *OpenAIGatewayService) forwardChatWithModel(
 		clampDirectChatOllamaOutputTokens(account, responsesReq)
 		rawInput := responsesReq.Input
 		responsesReq.Input = nil
-		responsesBody, err = marshalDirectChatWire(wire, rawInput, true)
+		if fused {
+			trustedStrings := entry.plainStringsValidated && !transform.contentChanged
+			var encoded []byte
+			encoded, err = json.Marshal(wire)
+			if err == nil {
+				responsesBody, err = marshalDirectChatMessages(encoded, chatReq.Messages, transform.promotedAll, trustedStrings)
+				if err != nil {
+					return nil, rejectGatewayRequest(c, writeChatCompletionsError, err.Error(), fmt.Errorf("convert chat completions to responses: %w", err))
+				}
+			}
+		} else {
+			responsesBody, err = marshalDirectChatWire(wire, rawInput, true)
+		}
 		if err != nil {
 			return nil, fmt.Errorf("marshal responses request: %w", err)
 		}

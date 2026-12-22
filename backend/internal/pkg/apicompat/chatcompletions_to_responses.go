@@ -27,7 +27,7 @@ func ChatCompletionsToResponses(req *ChatCompletionsRequest) (*ResponsesRequest,
 // request using the supplied max_output_tokens floor. Pass zero for a bridge
 // with no minimum output limit.
 func ChatCompletionsToResponsesWithMinOutputTokens(req *ChatCompletionsRequest, minOutputTokens int) (*ResponsesRequest, error) {
-	return chatCompletionsToResponses(req, minOutputTokens, false)
+	return chatCompletionsToResponses(req, minOutputTokens, false, true)
 }
 
 // ChatCompletionsToResponsesForAnthropic preserves Anthropic cache extensions,
@@ -36,10 +36,15 @@ func ChatCompletionsToResponsesWithMinOutputTokens(req *ChatCompletionsRequest, 
 // the Responses max_output_tokens floor and carries stop, which the Responses
 // API does not accept.
 func ChatCompletionsToResponsesForAnthropic(req *ChatCompletionsRequest) (*ResponsesRequest, error) {
-	return chatCompletionsToResponses(req, 0, true)
+	return chatCompletionsToResponses(req, 0, true, true)
 }
 
-func chatCompletionsToResponses(req *ChatCompletionsRequest, minOutputTokens int, anthropicBridge bool) (*ResponsesRequest, error) {
+// ChatCompletionsToResponsesWithoutInput leaves Input nil for direct wire assembly.
+func ChatCompletionsToResponsesWithoutInput(req *ChatCompletionsRequest, minOutputTokens int) (*ResponsesRequest, error) {
+	return chatCompletionsToResponses(req, minOutputTokens, false, false)
+}
+
+func chatCompletionsToResponses(req *ChatCompletionsRequest, minOutputTokens int, anthropicBridge, includeInput bool) (*ResponsesRequest, error) {
 	// Use one effective effort without changing the caller's field provenance.
 	// Legacy Responses ingress still distinguishes native reasoning from the
 	// flat Chat alias when deciding which top-level fields to replace.
@@ -47,9 +52,13 @@ func chatCompletionsToResponses(req *ChatCompletionsRequest, minOutputTokens int
 	if err := openai.ValidateGPT61ReasoningEffort(req.Model, effort); err != nil {
 		return nil, err
 	}
-	inputJSON, err := buildChatMessagesResponsesInputJSON(req.Messages, anthropicBridge)
-	if err != nil {
-		return nil, err
+	var inputJSON json.RawMessage
+	if includeInput {
+		var err error
+		inputJSON, err = buildChatMessagesResponsesInputJSON(req.Messages, anthropicBridge)
+		if err != nil {
+			return nil, err
+		}
 	}
 
 	out := &ResponsesRequest{
@@ -138,11 +147,23 @@ func chatCompletionsToResponses(req *ChatCompletionsRequest, minOutputTokens int
 // buildChatMessagesResponsesInputJSON assembles the input array directly into
 // one buffer. Plain text turns splice their validated raw JSON string token.
 func buildChatMessagesResponsesInputJSON(msgs []ChatMessage, anthropicCache bool) (json.RawMessage, error) {
+	dst := make([]byte, 0, ChatMessagesResponsesInputCapHint(msgs))
+	return AppendChatMessagesResponsesInputJSON(dst, msgs, anthropicCache, false)
+}
+
+// ChatMessagesResponsesInputCapHint estimates the input array size for text turns.
+func ChatMessagesResponsesInputCapHint(msgs []ChatMessage) int {
 	capHint := 2
 	for _, m := range msgs {
 		capHint += len(m.Content) + 64
 	}
-	b := make([]byte, 0, capHint)
+	return capHint
+}
+
+// AppendChatMessagesResponsesInputJSON appends one input value. trustedPlainStrings
+// requires prevalidated UTF-8 JSON string tokens without \u escapes.
+func AppendChatMessagesResponsesInputJSON(dst []byte, msgs []ChatMessage, anthropicCache, trustedPlainStrings bool) ([]byte, error) {
+	b := dst
 	b = append(b, '[')
 	legacyIDs := legacyFunctionCallIDs{msgs: msgs}
 	first := true
@@ -155,7 +176,11 @@ func buildChatMessagesResponsesInputJSON(msgs []ChatMessage, anthropicCache bool
 			m.ToolCallID = legacyIDs.claim(m.Name)
 		}
 		if isPlainChatRole(m.Role) {
-			raw, ok := extractRawJSONStringLiteral(m.Content)
+			raw := m.Content
+			ok := trustedPlainStrings && len(raw) > 0 && raw[0] == '"'
+			if !ok {
+				raw, ok = extractRawJSONStringLiteral(raw)
+			}
 			if len(m.Content) == 0 {
 				raw, ok = json.RawMessage(`""`), true
 			}
@@ -192,7 +217,7 @@ func buildChatMessagesResponsesInputJSON(msgs []ChatMessage, anthropicCache bool
 	}
 	if first {
 		// Match json.Marshal of the original nil item slice.
-		return json.RawMessage("null"), nil
+		return append(dst, "null"...), nil
 	}
 	b = append(b, ']')
 	return json.RawMessage(b), nil

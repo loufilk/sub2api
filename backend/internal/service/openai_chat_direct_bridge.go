@@ -3,11 +3,13 @@ package service
 import (
 	"bytes"
 	"context"
+	"encoding/binary"
 	"encoding/json"
 	"fmt"
 	"slices"
 	"strings"
 	"sync"
+	"unicode/utf8"
 	"unsafe"
 
 	"github.com/Wei-Shaw/sub2api/internal/pkg/apicompat"
@@ -23,6 +25,8 @@ const directChatCacheKey = "__openai_direct_chat"
 // Request bodies are immutable for the lifetime of a Gin request. Keep a
 // pointer (not uintptr) so the allocator cannot recycle a cached address.
 type directChatEntry struct {
+	plainStringsValidated bool
+
 	data    *byte
 	length  int
 	mode    string
@@ -43,7 +47,10 @@ func directChatRequest(c *gin.Context, body []byte, mode string) (*directChatEnt
 		}
 	}
 	e := &directChatEntry{data: data, length: len(body), mode: mode}
-	if mode != "standard" || !tryParseStandardChatRequestZeroCopy(body, &e.request) {
+	var scanner chatBodyScanner
+	if mode == "standard" && scanner.parse(body, &e.request) {
+		e.plainStringsValidated = !scanner.hasUnicodeEscape
+	} else {
 		if err := parseChatRequestForBridge(body, mode, &e.request); err != nil {
 			return nil, err
 		}
@@ -105,13 +112,33 @@ func marshalDirectChatWire(header any, rawInput json.RawMessage, alreadyMarshale
 		size--
 	}
 	out := make([]byte, 0, size)
+	out = appendDirectChatHeader(out, encoded)
+	out = append(out, rawInput...)
+	return append(out, '}'), nil
+}
+
+func appendDirectChatHeader(out, encoded []byte) []byte {
 	out = append(out, encoded[:len(encoded)-1]...)
 	if len(encoded) > 2 {
 		out = append(out, ',')
 	}
 	out = append(out, `"input":`...)
-	out = append(out, rawInput...)
-	return append(out, '}'), nil
+	return out
+}
+
+func marshalDirectChatMessages(encoded []byte, msgs []apicompat.ChatMessage, promotedAll, trustedStrings bool) ([]byte, error) {
+	body := make([]byte, 0, len(encoded)+apicompat.ChatMessagesResponsesInputCapHint(msgs)+12)
+	body = appendDirectChatHeader(body, encoded)
+	if promotedAll {
+		body = append(body, "[]"...)
+	} else {
+		var err error
+		body, err = apicompat.AppendChatMessagesResponsesInputJSON(body, msgs, false, trustedStrings)
+		if err != nil {
+			return nil, err
+		}
+	}
+	return append(body, '}'), nil
 }
 
 func directSystemText(raw json.RawMessage, oauth bool) (string, bool) {
@@ -141,9 +168,10 @@ func directSystemText(raw json.RawMessage, oauth bool) (string, bool) {
 }
 
 type directChatTransform struct {
-	callNames   []string
-	legacy      bool
-	promotedAll bool
+	callNames      []string
+	legacy         bool
+	contentChanged bool
+	promotedAll    bool
 }
 
 // Copy only the message headers we need to change. The converter reads
@@ -180,6 +208,7 @@ func prepareDirectChat(req *apicompat.ChatCompletionsRequest, oauth bool) (direc
 					return transform, err
 				}
 				var ok bool
+				transform.contentChanged = true
 				msg.Content, ok = applyJSONSpanEdits(msg.Content, edits)
 				if !ok {
 					return transform, fmt.Errorf("strip chat content breakpoint")
@@ -483,7 +512,13 @@ func (s *OpenAIGatewayService) applyDirectChatPolicy(ctx context.Context, a *Acc
 // small private buffer. encoding/json still owns all field and type mapping.
 // On any ambiguity discard the partial view and let the normal parser decide.
 func tryParseStandardChatRequestZeroCopy(body []byte, dst *apicompat.ChatCompletionsRequest) bool {
-	p := chatBodyScanner{body: body, raw: unsafe.String(unsafe.SliceData(body), len(body))}
+	var scanner chatBodyScanner
+	return scanner.parse(body, dst)
+}
+
+func (p *chatBodyScanner) parse(body []byte, dst *apicompat.ChatCompletionsRequest) bool {
+	*p = chatBodyScanner{body: body, raw: unsafe.String(unsafe.SliceData(body), len(body)),
+		header: make([]byte, 0, 512), contents: make([]json.RawMessage, 0, 8)}
 	if !p.value(0, chatRoot) || p.peek() != 0 || p.pos != len(body) || !p.messages {
 		return false
 	}
@@ -500,6 +535,8 @@ func tryParseStandardChatRequestZeroCopy(body []byte, dst *apicompat.ChatComplet
 }
 
 type chatBodyScanner struct {
+	hasUnicodeEscape bool
+
 	body        []byte
 	raw         string
 	pos, copied int
@@ -636,7 +673,26 @@ func (p *chatBodyScanner) container(depth int, scope chatScanScope, open byte) b
 func (p *chatBodyScanner) quoted() bool {
 	p.pos++
 	for p.pos < len(p.body) {
+		if len(p.body)-p.pos >= 8 {
+			w := binary.LittleEndian.Uint64(p.body[p.pos:])
+			// Detect controls, DEL, high bytes and either JSON delimiter.
+			const ones = 0x0101010101010101
+			special := w | (w - 0x20*ones) | (w + ones) |
+				((w ^ ('"' * ones)) - ones) | ((w ^ ('\\' * ones)) - ones)
+			if special&0x8080808080808080 == 0 {
+				p.pos += 8
+				continue
+			}
+		}
 		c := p.body[p.pos]
+		if c >= utf8.RuneSelf {
+			_, size := utf8.DecodeRune(p.body[p.pos:])
+			if size == 1 {
+				return false
+			}
+			p.pos += size
+			continue
+		}
 		p.pos++
 		if c == '"' {
 			return true
@@ -655,6 +711,7 @@ func (p *chatBodyScanner) quoted() bool {
 		switch esc {
 		case '"', '\\', '/', 'b', 'f', 'n', 'r', 't':
 		case 'u':
+			p.hasUnicodeEscape = true
 			if len(p.body)-p.pos < 4 {
 				return false
 			}
