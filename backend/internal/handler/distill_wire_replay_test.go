@@ -9,8 +9,10 @@ import (
 	"encoding/json"
 	"fmt"
 	"io"
+	"math"
 	"net"
 	"net/http"
+	"net/http/httptest"
 	"net/http/pprof"
 	"os"
 	"runtime"
@@ -19,7 +21,9 @@ import (
 	"strings"
 	"sync"
 	"sync/atomic"
+	"syscall"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/Wei-Shaw/sub2api/internal/config"
@@ -39,6 +43,8 @@ type distillConfig struct {
 	bind, upstream, profile, mode, regime, account string
 	concurrency                                    int
 	duration                                       time.Duration
+	drainOnly                                      bool
+	wireLimit                                      float64
 	memory                                         bool // separate contract test only
 }
 type distillFixture struct {
@@ -140,26 +146,54 @@ func (b *distillBilling) Apply(_ context.Context, cmd *service.UsageBillingComma
 }
 
 // Count HTTP bytes, including headers and chunk framing, at the gateway boundary.
+// One byte bucket per direction, shared across both gateway connections and
+// all workers. next tracks reservations, with at most 32 KiB of idle credit.
+type distillDirection struct {
+	atomic.Int64
+	bytesPerSec float64
+	mu          sync.Mutex
+	next        time.Time
+}
+
+func (d *distillDirection) accountBytes(n int) {
+	d.Add(int64(n))
+	if d.bytesPerSec == 0 || n == 0 {
+		return
+	}
+	d.mu.Lock()
+	now := time.Now()
+	floor := now.Add(-time.Duration((32 << 10) * 1e9 / d.bytesPerSec))
+	if d.next.Before(floor) {
+		d.next = floor
+	}
+	d.next = d.next.Add(time.Duration(float64(n) * 1e9 / d.bytesPerSec))
+	delay := d.next.Sub(now)
+	d.mu.Unlock()
+	if delay > 0 {
+		time.Sleep(delay)
+	}
+}
+
 type distillConn struct {
 	net.Conn
-	rx, tx *atomic.Int64
+	rx, tx *distillDirection
 }
 
 func (c distillConn) Read(p []byte) (int, error) {
 	n, e := c.Conn.Read(p)
-	c.rx.Add(int64(n))
+	c.rx.accountBytes(n)
 	return n, e
 }
 
 func (c distillConn) Write(p []byte) (int, error) {
 	n, e := c.Conn.Write(p)
-	c.tx.Add(int64(n))
+	c.tx.accountBytes(n)
 	return n, e
 }
 
 type distillListener struct {
 	net.Listener
-	rx, tx *atomic.Int64
+	rx, tx *distillDirection
 }
 
 func (l distillListener) Accept() (net.Conn, error) {
@@ -173,14 +207,15 @@ func (l distillListener) Accept() (net.Conn, error) {
 type distillReplay struct {
 	service.HTTPUpstream
 	distillConfig
-	ingress                                   *http.Server
-	pool                                      []distillFixture
-	rx, tx, limited, switched, canceled, seen atomic.Int64
-	first                                     sync.Map
-	cancels                                   sync.Map
-	upstreamClient                            *http.Client
-	upstreamHost                              string
-	billing                                   distillBilling
+	ingress                           *http.Server
+	pool                              []distillFixture
+	rx, tx                            distillDirection
+	limited, switched, canceled, seen atomic.Int64
+	first                             sync.Map
+	cancels                           sync.Map
+	upstreamClient                    *http.Client
+	upstreamHost                      string
+	billing                           distillBilling
 }
 
 func (d *distillReplay) serve(t *testing.T, addr string, h http.Handler, ingress bool) (string, *http.Client) {
@@ -256,6 +291,21 @@ func (d *distillReplay) Do(r *http.Request, _ string, account int64, _ int) (*ht
 	return d.upstreamClient.Do(req)
 }
 
+var distillScratch = sync.Pool{New: func() any { return new([32 << 10]byte) }}
+
+// Hide io.Discard.ReadFrom so CopyBuffer uses the supplied scratch space.
+var distillSink = &struct{ io.Writer }{io.Discard}
+
+func distillDrain(body io.Reader) (int64, error) {
+	buf, ok := distillScratch.Get().(*[32 << 10]byte)
+	if !ok {
+		panic("invalid distill scratch buffer")
+	}
+	n, err := io.CopyBuffer(distillSink, body, buf[:])
+	distillScratch.Put(buf)
+	return n, err
+}
+
 func (d *distillReplay) fixture(w http.ResponseWriter, r *http.Request) {
 	id := r.Header.Get("X-Fixture-ID")
 	i, err := strconv.Atoi(id)
@@ -264,17 +314,6 @@ func (d *distillReplay) fixture(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	f := d.pool[i%len(d.pool)]
-	var rd io.Reader = r.Body
-	if d.mode != "A" {
-		gz, err := gzip.NewReader(rd)
-		if err != nil {
-			http.Error(w, "gzip", 400)
-			return
-		}
-		defer gz.Close()
-		rd = gz
-	}
-	raw, err := io.ReadAll(rd)
 	oauth := d.account == "oauth"
 	field := "messages"
 	path := distillPath
@@ -282,9 +321,32 @@ func (d *distillReplay) fixture(w http.ResponseWriter, r *http.Request) {
 		field = "input"
 		path = "/responses"
 	}
-	if err != nil || (d.mode == "A" && r.Header.Get("Content-Encoding") != "") || !strings.HasSuffix(r.URL.Path, path) || !gjson.GetBytes(raw, field).IsArray() || !bytes.Contains(raw, []byte("Summarize the outliers.")) || gjson.GetBytes(raw, "stream").Bool() != (oauth || f.stream) {
+	if (d.mode == "A" && r.Header.Get("Content-Encoding") != "") || !strings.HasSuffix(r.URL.Path, path) {
 		http.Error(w, "unexpected upstream payload "+r.URL.Path, 400)
 		return
+	}
+	if d.drainOnly {
+		n, err := distillDrain(r.Body)
+		if err != nil || n == 0 || (r.ContentLength >= 0 && n != r.ContentLength) {
+			http.Error(w, "incomplete upstream payload", 400)
+			return
+		}
+	} else {
+		var rd io.Reader = r.Body
+		if d.mode != "A" {
+			gz, err := gzip.NewReader(rd)
+			if err != nil {
+				http.Error(w, "gzip", 400)
+				return
+			}
+			defer gz.Close()
+			rd = gz
+		}
+		raw, err := io.ReadAll(rd)
+		if err != nil || !gjson.GetBytes(raw, field).IsArray() || !bytes.Contains(raw, []byte("Summarize the outliers.")) || gjson.GetBytes(raw, "stream").Bool() != (oauth || f.stream) {
+			http.Error(w, "unexpected upstream payload "+r.URL.Path, 400)
+			return
+		}
 	}
 	d.seen.Add(1)
 	if d.regime == "W2" {
@@ -471,6 +533,62 @@ func (d *distillReplay) request(t *testing.T, client *http.Client, url string, i
 	}
 }
 
+func TestDistillWireLimit(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		const burst = 32 << 10
+		rx, tx := &distillDirection{bytesPerSec: 118.6e6}, &distillDirection{bytesPerSec: 118.6e6}
+		start := time.Now()
+		var wg sync.WaitGroup
+		for _, direction := range []*distillDirection{rx, tx} {
+			direction.accountBytes(burst)
+			for range 2 {
+				wg.Go(func() { direction.accountBytes(59_300_000) })
+			}
+		}
+		wg.Wait()
+		require.Equal(t, time.Second, time.Since(start))
+		require.Equal(t, int64(118_600_000+burst), rx.Load())
+		require.Equal(t, rx.Load(), tx.Load())
+	})
+}
+
+func TestDistillFixtureDrain(t *testing.T) {
+	d := &distillReplay{distillConfig: distillConfig{mode: "A", account: "apikey"}, pool: []distillFixture{{reply: "one"}, {stream: true, reply: "two"}}}
+	payload := strings.Repeat("x", 2*(32<<10)+1)
+	send := func(i int, extra int64) *httptest.ResponseRecorder {
+		r := httptest.NewRequest(http.MethodPost, distillPath, strings.NewReader(payload))
+		r.Header.Set("X-Fixture-ID", strconv.Itoa(i))
+		r.ContentLength += extra
+		w := httptest.NewRecorder()
+		d.fixture(w, r)
+		return w
+	}
+	require.Equal(t, http.StatusBadRequest, send(0, 0).Code)
+	d.drainOnly = true
+	require.Equal(t, http.StatusBadRequest, send(0, 1).Code)
+	for i, f := range d.pool {
+		w := send(i, 0)
+		require.Equal(t, http.StatusOK, w.Code)
+		require.True(t, distillValidate(f, w.Header().Get("Content-Type"), w.Body.Bytes()))
+	}
+	require.Equal(t, int64(2), d.seen.Load())
+}
+
+func BenchmarkDistillDrain(b *testing.B) {
+	payload := make([]byte, 1370000)
+	reader := bytes.NewReader(payload)
+	// Match an HTTP body without bytes.Reader's WriteTo shortcut.
+	body := &struct{ io.Reader }{reader}
+	b.SetBytes(int64(len(payload)))
+	b.ReportAllocs()
+	for b.Loop() {
+		reader.Reset(payload)
+		if n, err := distillDrain(body); err != nil || n != int64(len(payload)) {
+			b.Fatalf("drained %d bytes, err %v", n, err)
+		}
+	}
+}
+
 func TestDistillWireReplaySmoke(t *testing.T) {
 	start := time.Now()
 	for _, account := range []string{"oauth", "apikey"} {
@@ -517,15 +635,26 @@ func TestDistillWireReplay(t *testing.T) {
 	require.NoError(t, err)
 	require.Positive(t, n)
 	c := distillConfig{bind: env("BIND_ADDR", "127.0.0.1:0"), upstream: env("UPSTREAM_ADDR", "127.0.0.1:0"), profile: env("PPROF_ADDR", ""), mode: env("MODE", "A"), regime: env("REGIME", "W1"), account: env("ACCOUNT_TYPE", "oauth"), duration: dur, concurrency: n}
+	c.drainOnly = os.Getenv("DISTILL_REPLAY_VALIDATE_UPSTREAM") != "1"
+	c.wireLimit, err = strconv.ParseFloat(env("WIRE_LIMIT_MBPS", "0"), 64)
+	require.NoError(t, err)
+	require.True(t, c.wireLimit >= 0 && !math.IsInf(c.wireLimit*1e6, 0), "expected finite nonnegative MB/s")
 	require.Contains(t, []string{"A", "B", "C"}, c.mode)
 	require.Contains(t, []string{"W1", "W2"}, c.regime)
 	require.Contains(t, []string{"oauth", "apikey"}, c.account)
 	distillRun(t, c)
 }
 
+func distillCPUSeconds(t *testing.T) float64 {
+	var usage syscall.Rusage
+	require.NoError(t, syscall.Getrusage(syscall.RUSAGE_SELF, &usage))
+	return float64(usage.Utime.Nano()+usage.Stime.Nano()) / 1e9
+}
+
 func distillRun(t *testing.T, c distillConfig) {
 	gin.SetMode(gin.TestMode)
 	d := &distillReplay{distillConfig: c, pool: distillPool(t, c)}
+	d.rx.bytesPerSec, d.tx.bytesPerSec = c.wireLimit*1e6, c.wireLimit*1e6
 	d.upstreamHost, d.upstreamClient = d.serve(t, c.upstream, http.HandlerFunc(d.fixture), false)
 	host, client := d.serve(t, c.bind, d.router(t), true)
 	if c.profile != "" {
@@ -544,6 +673,7 @@ func distillRun(t *testing.T, c distillConfig) {
 	var next atomic.Int64
 	var wg sync.WaitGroup
 	runtime.ReadMemStats(&before)
+	cpuStart := distillCPUSeconds(t)
 	start := time.Now()
 	for range c.concurrency {
 		wg.Add(1)
@@ -560,6 +690,7 @@ func distillRun(t *testing.T, c distillConfig) {
 	}
 	wg.Wait()
 	elapsed := time.Since(start).Seconds()
+	cores := (distillCPUSeconds(t) - cpuStart) / elapsed
 	// A streaming client can finish before the handler returns from billing.
 	drain, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 	defer cancel()
@@ -583,6 +714,8 @@ func distillRun(t *testing.T, c distillConfig) {
 	rx, tx := float64(d.rx.Load())/1e6/elapsed, float64(d.tx.Load())/1e6/elapsed
 	if c.duration > 0 {
 		metrics := map[string]any{
+			"cpu_cores_utilized": cores, "cpu_pct_of_host": cores / float64(runtime.NumCPU()) * 100,
+			"wire_limit_mbps": c.wireLimit, "validate_upstream": !c.drainOnly,
 			"mode": c.mode, "regime": c.regime, "account_type": c.account, "duration_sec": elapsed, "total_requests": n, "ok_200": ok, "status_429": s.limited, "status_other": s.other, "errors": s.errors,
 			"upstream_429": d.limited.Load(), "failovers": d.switched.Load(), "client_499": d.canceled.Load(),
 			"tps": float64(n) / elapsed, "rx_mb_per_sec": rx, "tx_mb_per_sec": tx, "total_wire_mb_per_sec": rx + tx,
