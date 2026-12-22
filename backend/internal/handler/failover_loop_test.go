@@ -111,6 +111,60 @@ func TestSameAccountRetryDeadlineAllows(t *testing.T) {
 	}))
 }
 
+func TestSameAccountRetryOAuth429CountCap(t *testing.T) {
+	err := &service.UpstreamFailoverError{
+		StatusCode:                  http.StatusTooManyRequests,
+		RetryableOnSameAccount:      true,
+		SameAccountRetryDeadline:    time.Now().Add(time.Minute),
+		OAuth429SameAccountRetryMax: 2,
+	}
+	for _, poolLimit := range []int{0, 1, 5} {
+		require.True(t, sameAccountRetryAllowed(err, 1, poolLimit))
+		require.False(t, sameAccountRetryAllowed(err, 2, poolLimit))
+		require.Equal(t, 2, sameAccountRetryLogLimit(err, poolLimit))
+	}
+	err.OAuth429SameAccountRetryMax = -1
+	require.False(t, sameAccountRetryAllowed(err, 0, 5))
+	require.Zero(t, sameAccountRetryLogLimit(err, 5))
+
+	// A separate error cap and ordinary pool retries ignore the OAuth setting.
+	err.SameAccountRetryMax = 1
+	require.True(t, sameAccountRetryAllowed(err, 0, 5))
+	require.Equal(t, 1, sameAccountRetryLogLimit(err, 5))
+	err.SameAccountRetryMax = 0
+	err.SameAccountRetryDeadline = time.Time{}
+	require.True(t, sameAccountRetryAllowed(err, 0, 5))
+	require.Equal(t, 5, sameAccountRetryLogLimit(err, 5))
+}
+
+func TestSameAccountRetryAllowedWithContext(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		err := &service.UpstreamFailoverError{
+			RetryableOnSameAccount:   true,
+			RequestScopedTransient:   true,
+			SameAccountRetryDeadline: time.Now().Add(time.Second),
+		}
+		require.True(t, sameAccountRetryAllowedWithContext(nil, err, 0, 0))
+		// The second backoff is exactly one second, exhausting the service window.
+		require.False(t, sameAccountRetryAllowedWithContext(t.Context(), err, 1, 0))
+		err.SameAccountRetryDelay = 2 * time.Second
+		require.False(t, sameAccountRetryAllowed(err, 0, 3))
+		err.SameAccountRetryDeadline = time.Time{}
+		ctx, cancel := context.WithTimeout(t.Context(), 2*time.Second)
+		defer cancel()
+		err.SameAccountRetryDelay = 2*time.Second - time.Nanosecond
+		require.True(t, sameAccountRetryAllowedWithContext(ctx, err, 0, 3))
+		require.False(t, sameAccountRetryAllowedWithContext(ctx, err, 0, 0))
+		err.SameAccountRetryDelay = 2 * time.Second
+		require.False(t, sameAccountRetryAllowedWithContext(ctx, err, 0, 3), "backoff ends exactly at the request deadline")
+		err.SameAccountRetryDelay += time.Nanosecond
+		require.False(t, sameAccountRetryAllowedWithContext(ctx, err, 0, 3))
+		cancel()
+		err.SameAccountRetryDelay = time.Millisecond
+		require.False(t, sameAccountRetryAllowedWithContext(ctx, err, 0, 3))
+	})
+}
+
 func TestEffectiveSameAccountRetryLimitHonorsErrorCapAndDisabledAccount(t *testing.T) {
 	account := &service.Account{Type: service.AccountTypeAPIKey, Credentials: map[string]any{"pool_mode": true, "pool_mode_retry_count": float64(3)}}
 	require.Equal(t, 1, effectiveSameAccountRetryLimit(&service.UpstreamFailoverError{SameAccountRetryMax: 1}, account))
@@ -1231,25 +1285,25 @@ func TestWSSameAccountRetryRetainsBoundedRequestScopedCapacityRetry(t *testing.T
 		StatusCode: http.StatusServiceUnavailable, RetryableOnSameAccount: true, RequestScopedTransient: true,
 	}
 	t.Run("first attempt may retry", func(t *testing.T) {
-		require.True(t, wsSameAccountRetryAllowed(account, failure, 0))
+		require.True(t, wsSameAccountRetryAllowed(t.Context(), account, failure, 0))
 	})
 	t.Run("configured limit still applies", func(t *testing.T) {
-		require.False(t, wsSameAccountRetryAllowed(account, failure, 1))
+		require.False(t, wsSameAccountRetryAllowed(t.Context(), account, failure, 1))
 	})
 	t.Run("non-transient 503 cannot retry", func(t *testing.T) {
 		other := *failure
 		other.RequestScopedTransient = false
-		require.False(t, wsSameAccountRetryAllowed(account, &other, 0))
+		require.False(t, wsSameAccountRetryAllowed(t.Context(), account, &other, 0))
 	})
 	t.Run("explicit zero disables capacity retry", func(t *testing.T) {
 		disabled := &service.Account{Type: service.AccountTypeAPIKey, Credentials: map[string]any{"pool_mode": true, "pool_mode_retry_count": float64(0)}}
-		require.False(t, wsSameAccountRetryAllowed(disabled, failure, 0))
+		require.False(t, wsSameAccountRetryAllowed(t.Context(), disabled, failure, 0))
 	})
 	t.Run("OAuth 429 with deadline still retries", func(t *testing.T) {
 		rateLimit := &service.UpstreamFailoverError{
 			StatusCode: http.StatusTooManyRequests, RetryableOnSameAccount: true, SameAccountRetryDeadline: time.Now().Add(time.Minute),
 		}
-		require.True(t, wsSameAccountRetryAllowed(account, rateLimit, 0))
+		require.True(t, wsSameAccountRetryAllowed(t.Context(), account, rateLimit, 0))
 	})
 }
 

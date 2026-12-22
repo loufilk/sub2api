@@ -550,6 +550,9 @@ func (s *OpenAIGatewayService) newOpenAIAccountFailoverErrorWithClassificationHe
 		failoverErr.RetryableOnSameAccount = false
 	}
 	if oauth429Retry {
+		if s != nil && s.cfg != nil {
+			failoverErr.OAuth429SameAccountRetryMax = s.cfg.Gateway.OpenAIOAuth429SameAccountMaxRetries
+		}
 		failoverErr.SameAccountRetryDeadline = s.openAIOAuth429RetryDeadline(account)
 		failoverErr.SameAccountRetryDelay = openAIOAuth429SameAccountRetryDelay(responseHeaders, failoverErr.SameAccountRetryDeadline)
 	}

@@ -11,6 +11,7 @@ import (
 	"regexp"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/Wei-Shaw/sub2api/internal/config"
@@ -30,6 +31,69 @@ type upstreamRequestCompressionTransport struct {
 	rules     []config.UpstreamRequestCompressionRule
 	codexMode string
 	cooldowns *sync.Map
+}
+
+// UpstreamCompressionStatsSnapshot counts decisions for one coding. Byte totals
+// cover applied encodings only. Duration includes unsuccessful compression work.
+type UpstreamCompressionStatsSnapshot struct {
+	Attempts        uint64
+	Applied         uint64
+	Bypassed        uint64
+	RawBytes        uint64
+	CompressedBytes uint64
+	DurationNanos   uint64
+}
+
+type upstreamCompressionStatsCounters struct {
+	attempts, applied, bypassed              atomic.Uint64
+	rawBytes, compressedBytes, durationNanos atomic.Uint64
+}
+
+var upstreamCompressionStats = map[string]*upstreamCompressionStatsCounters{
+	"gzip": {},
+	"zstd": {},
+}
+
+// SnapshotUpstreamCompressionStats reads each counter independently.
+func SnapshotUpstreamCompressionStats() map[string]UpstreamCompressionStatsSnapshot {
+	out := make(map[string]UpstreamCompressionStatsSnapshot, len(upstreamCompressionStats))
+	for coding, stats := range upstreamCompressionStats {
+		out[coding] = UpstreamCompressionStatsSnapshot{
+			Attempts:        stats.attempts.Load(),
+			Applied:         stats.applied.Load(),
+			Bypassed:        stats.bypassed.Load(),
+			RawBytes:        stats.rawBytes.Load(),
+			CompressedBytes: stats.compressedBytes.Load(),
+			DurationNanos:   stats.durationNanos.Load(),
+		}
+	}
+	return out
+}
+
+// ResetUpstreamCompressionStatsForTest clears both codings between tests.
+func ResetUpstreamCompressionStatsForTest() {
+	for _, stats := range upstreamCompressionStats {
+		stats.attempts.Store(0)
+		stats.applied.Store(0)
+		stats.bypassed.Store(0)
+		stats.rawBytes.Store(0)
+		stats.compressedBytes.Store(0)
+		stats.durationNanos.Store(0)
+	}
+}
+
+func (stats *upstreamCompressionStatsCounters) record(start time.Time, rawBytes, compressedBytes int64) {
+	stats.attempts.Add(1)
+	if !start.IsZero() {
+		stats.durationNanos.Add(uint64(time.Since(start)))
+	}
+	if compressedBytes == 0 {
+		stats.bypassed.Add(1)
+		return
+	}
+	stats.applied.Add(1)
+	stats.rawBytes.Add(uint64(rawBytes))
+	stats.compressedBytes.Add(uint64(compressedBytes))
 }
 
 type compressionRejection struct {
@@ -54,7 +118,12 @@ func (t *upstreamRequestCompressionTransport) RoundTrip(req *http.Request) (*htt
 	}
 	origin := req.URL.Scheme + "://" + req.URL.Host
 	coding := t.coding(req, origin)
-	if (coding != "zstd" && coding != "gzip") || !canCompressUpstreamRequest(req) {
+	stats := upstreamCompressionStats[coding]
+	if stats == nil {
+		return t.base.RoundTrip(req)
+	}
+	if !canCompressUpstreamRequest(req) {
+		stats.record(time.Time{}, 0, 0)
 		return t.base.RoundTrip(req)
 	}
 	key := strings.ToLower(origin) + " " + coding
@@ -62,15 +131,19 @@ func (t *upstreamRequestCompressionTransport) RoundTrip(req *http.Request) (*htt
 		if entry, ok := t.cooldowns.Load(key); ok {
 			rejection, ok := entry.(compressionRejection)
 			if ok && rejection.path == req.URL.EscapedPath() && time.Now().Before(rejection.until) {
+				stats.record(time.Time{}, 0, 0)
 				return t.base.RoundTrip(req)
 			}
 		}
 	}
 
 	var compressed bytes.Buffer
+	start := time.Now()
 	if !compressUpstreamRequestBody(req, coding, &compressed) || int64(compressed.Len()) >= req.ContentLength {
+		stats.record(start, 0, 0)
 		return t.base.RoundTrip(req)
 	}
+	stats.record(start, req.ContentLength, int64(compressed.Len()))
 
 	// Apply the encoding per physical send. Redirects and provider fallbacks
 	// continue to see the original body and re-evaluate the destination rule.

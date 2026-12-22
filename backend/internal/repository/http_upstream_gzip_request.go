@@ -8,6 +8,7 @@ import (
 	"mime"
 	"net/http"
 	"strings"
+	"time"
 )
 
 const (
@@ -55,7 +56,18 @@ func (s *httpUpstreamService) httpClientWithGzip(client *http.Client) *http.Clie
 // body addressed to an allowlisted host and gzip saves at least 10% of the
 // bytes. The original body is never consumed on a skip.
 func (s *httpUpstreamService) gzipUpstreamRequestBody(req *http.Request) *http.Request {
-	if req == nil || req.URL == nil || req.Body == nil || req.GetBody == nil {
+	if req == nil {
+		return req
+	}
+	stats := upstreamCompressionStats["gzip"]
+	var start time.Time
+	applied := false
+	defer func() {
+		if !applied {
+			stats.record(start, 0, 0)
+		}
+	}()
+	if req.URL == nil || req.Body == nil || req.GetBody == nil {
 		return req
 	}
 	if req.ContentLength < upstreamGzipMinBodyBytes || req.ContentLength > upstreamGzipMaxBodyBytes {
@@ -75,6 +87,7 @@ func (s *httpUpstreamService) gzipUpstreamRequestBody(req *http.Request) *http.R
 	}
 	defer func() { <-upstreamGzipSlots }()
 
+	start = time.Now()
 	body, err := req.GetBody()
 	if err != nil {
 		return req
@@ -101,6 +114,8 @@ func (s *httpUpstreamService) gzipUpstreamRequestBody(req *http.Request) *http.R
 	if buf.Len() >= len(raw)*9/10 {
 		return req // not worth the CPU: forward the original JSON
 	}
+	applied = true
+	stats.record(start, req.ContentLength, int64(buf.Len()))
 
 	out := req.Clone(req.Context())
 	// Some forwarding paths preserve the caller's header casing in the map.

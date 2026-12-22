@@ -204,6 +204,26 @@ func TestLoadGeminiSameAccountRetries(t *testing.T) {
 	require.Zero(t, cfg.Gateway.MaxSameAccountRetriesGemini)
 }
 
+func TestLoadOpenAIOAuth429SameAccountMaxRetries(t *testing.T) {
+	const key = "GATEWAY_OPENAI_OAUTH_429_SAME_ACCOUNT_MAX_RETRIES"
+	for _, tc := range []struct {
+		value string
+		want  int
+	}{{"", 0}, {"1", 1}, {"-1", -1}} {
+		t.Run(fmt.Sprintf("limit=%d", tc.want), func(t *testing.T) {
+			resetViperWithJWTSecret(t)
+			t.Setenv(key, tc.value)
+			cfg, err := Load()
+			require.NoError(t, err)
+			require.Equal(t, tc.want, cfg.Gateway.OpenAIOAuth429SameAccountMaxRetries)
+		})
+	}
+	resetViperWithJWTSecret(t)
+	t.Setenv(key, "-2")
+	_, err := Load()
+	require.ErrorContains(t, err, "gateway.openai_oauth_429_same_account_max_retries must be >= -1")
+}
+
 func TestValidateMinOutputTokensMinimum(t *testing.T) {
 	resetViperWithJWTSecret(t)
 	cfg, err := Load()

@@ -1464,6 +1464,9 @@ type GatewayConfig struct {
 	MaxAccountSwitchesGemini int `mapstructure:"max_account_switches_gemini"`
 	// Gemini 同账号重试次数（429/5xx 等可重试错误在换号前对同一账号的重发次数，不含首次请求）
 	MaxSameAccountRetriesGemini int `mapstructure:"max_same_account_retries_gemini"`
+	// OpenAIOAuth429SameAccountMaxRetries caps retries within the OAuth 429 window.
+	// Zero uses the deadline alone and -1 disables same-account retries.
+	OpenAIOAuth429SameAccountMaxRetries int `mapstructure:"openai_oauth_429_same_account_max_retries"`
 
 	// Let the upstream decide whether to stream thought summaries on Antigravity Gemini compatibility requests.
 	AntigravityGeminiOmitIncludeThoughts bool `mapstructure:"antigravity_gemini_omit_include_thoughts"`
@@ -2913,6 +2916,8 @@ func setDefaults() {
 	viper.SetDefault("gateway.api_key_queue.max_waiting", defaultAPIKeyQueueMaxWaiting)
 	viper.SetDefault("gateway.api_key_queue.timeout_seconds", defaultAPIKeyQueueTimeoutSeconds)
 	viper.SetDefault("gateway.max_same_account_retries_gemini", 4)
+	viper.SetDefault("gateway.openai_oauth_429_same_account_max_retries", 0)
+	_ = viper.BindEnv("gateway.openai_oauth_429_same_account_max_retries", "GATEWAY_OPENAI_OAUTH_429_SAME_ACCOUNT_MAX_RETRIES")
 	viper.SetDefault("gateway.force_codex_cli", false)
 	viper.SetDefault("gateway.codex_ws_anchor.ttl_seconds", 3600)
 	viper.SetDefault("gateway.codex_gateway_pin.ttl_seconds", 230)
@@ -3961,6 +3966,9 @@ func (c *Config) Validate() error {
 	}
 	if c.Gateway.MaxSameAccountRetriesGemini < 0 || c.Gateway.MaxSameAccountRetriesGemini > 10 {
 		return fmt.Errorf("gateway.max_same_account_retries_gemini must be between 0-10")
+	}
+	if c.Gateway.OpenAIOAuth429SameAccountMaxRetries < -1 {
+		return fmt.Errorf("gateway.openai_oauth_429_same_account_max_retries must be >= -1")
 	}
 	if c.Gateway.OpenAIFirstOutputTimeoutSeconds < 0 || c.Gateway.OpenAIFirstOutputTimeoutSeconds > 600 ||
 		(c.Gateway.OpenAIFirstOutputTimeoutSeconds > 0 && c.Gateway.OpenAIFirstOutputTimeoutSeconds < 30) {
