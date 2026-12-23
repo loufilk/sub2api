@@ -4,8 +4,10 @@ package handler
 
 import (
 	"context"
+	"io"
 	"net/http"
 	"net/http/httptest"
+	"strings"
 	"testing"
 	"testing/synctest"
 	"time"
@@ -123,4 +125,54 @@ func TestGateway429TerminalPolicyDoesNotReserveReplay(t *testing.T) {
 	e.RequestScopedTransient = false
 	require.True(t, h.admit429Switch(ctx, account, e, 0, 5, &state))
 	require.False(t, h.admit429Switch(ctx, account, e, 1, 5, &state))
+}
+
+func TestGateway429OAuthQuotaHintOnlyAppliesToExhaustedAccount(t *testing.T) {
+	for _, route := range []string{"chat", "responses"} {
+		for _, tc := range []struct {
+			name  string
+			limit int
+			body  string
+			code  int
+			calls []int64
+		}{
+			{"quota", 1, `{"error":{"type":"usage_limit_reached"}}`, 200, []int64{1, 2}},
+			{"unknown", 1, `{"error":{"message":"please retry later"}}`, 429, []int64{1}},
+			{"disabled", 0, `{"error":{"type":"usage_limit_reached"}}`, 429, []int64{1}},
+			{"provider", 1, `{"error":{"code":"rate_limit_exceeded"}}`, 429, []int64{1}},
+		} {
+			t.Run(route+"/"+tc.name, func(t *testing.T) {
+				ctx, cancel := context.WithTimeout(t.Context(), 3*time.Second)
+				defer cancel()
+				ctx = service.WithGateway429Budget(ctx, service.NewSettingService(&gateway429Repo{count: tc.limit}, nil))
+				upstream := &excelBPSFailoverUpstream{answer: func(call int) *http.Response {
+					if call != 0 {
+						return excelBPSCompleted()
+					}
+					resp := excelBPS429("60")
+					resp.Body = io.NopCloser(strings.NewReader(tc.body))
+					return resp
+				}}
+				repo := &initialAdmissionRepo{}
+				h := newInitialAdmissionHandler(t, repo, upstream)
+				for i := range repo.accounts {
+					repo.accounts[i].Extra = nil
+				}
+				c, w := newExcelBPSFailoverTestContext(ctx, false)
+				if route == "chat" {
+					body := `{"model":"gpt-6-astra","messages":[{"role":"user","content":"hello"}]}`
+					c.Request.URL.Path = "/v1/chat/completions"
+					c.Request.Body = io.NopCloser(strings.NewReader(body))
+					c.Request.ContentLength = int64(len(body))
+					h.ChatCompletions(c)
+				} else {
+					h.Responses(c)
+				}
+				require.NoError(t, ctx.Err())
+				require.Equal(t, tc.calls, upstream.calls())
+				require.Equal(t, tc.code, w.Code)
+				require.False(t, service.AllowGateway429Retry(ctx, 429, nil, nil))
+			})
+		}
+	}
 }

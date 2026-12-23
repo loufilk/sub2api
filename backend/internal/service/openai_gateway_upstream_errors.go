@@ -488,6 +488,12 @@ func (s *OpenAIGatewayService) newOpenAIHTTPAccountFailoverError(
 	retryableOnSameAccount bool,
 ) *UpstreamFailoverError {
 	failoverErr := s.newOpenAIAccountFailoverError(account, statusCode, responseHeaders, responseBody, upstreamMsg, shouldDisable, retryableOnSameAccount)
+	// An explicit OAuth quota refusal belongs to the exhausted account.
+	// Keep provider-wide and ambiguous throttles subject to the original wait.
+	if statusCode == http.StatusTooManyRequests && isOpenAIOAuthAccount(account) &&
+		failoverErr.Scope == "" && !failoverErr.RequestScopedTransient && isOpenAIQuotaExhaustedResponse(responseBody) {
+		failoverErr.Scope = GatewayFailureScopeAccount
+	}
 	if isOpenAIWallet403(account, statusCode, responseBody) {
 		// Even if a local cooldown is disabled, replaying this key cannot refill its wallet.
 		failoverErr.Reason = OpenAIWalletExhaustedReason
