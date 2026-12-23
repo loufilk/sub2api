@@ -11,13 +11,25 @@ import (
 	"github.com/stretchr/testify/require"
 )
 
+// resetUpstreamCompressionStatsForTest clears both codings between tests.
+func resetUpstreamCompressionStatsForTest() {
+	for _, stats := range upstreamCompressionStats {
+		stats.attempts.Store(0)
+		stats.applied.Store(0)
+		stats.bypassed.Store(0)
+		stats.rawBytes.Store(0)
+		stats.compressedBytes.Store(0)
+		stats.durationNanos.Store(0)
+	}
+}
+
 func TestUpstreamCompressionStats(t *testing.T) {
 	const host = "upstream.example"
 	body := gzipRepeatableJSON()
 	for _, coding := range []string{"gzip", "zstd"} {
 		t.Run(coding, func(t *testing.T) {
-			ResetUpstreamCompressionStatsForTest()
-			t.Cleanup(ResetUpstreamCompressionStatsForTest)
+			resetUpstreamCompressionStatsForTest()
+			t.Cleanup(resetUpstreamCompressionStatsForTest)
 			var wireBytes int64
 			transport := &upstreamRequestCompressionTransport{
 				rules:     []config.UpstreamRequestCompressionRule{{Origin: "https://" + host, Encoding: coding}},
@@ -48,15 +60,15 @@ func TestUpstreamCompressionStats(t *testing.T) {
 			require.Positive(t, wireBytes)
 			require.Equal(t, uint64(wireBytes), stats.CompressedBytes)
 			require.Positive(t, stats.DurationNanos)
-			ResetUpstreamCompressionStatsForTest()
+			resetUpstreamCompressionStatsForTest()
 			require.Equal(t, map[string]UpstreamCompressionStatsSnapshot{"gzip": {}, "zstd": {}}, SnapshotUpstreamCompressionStats())
 		})
 	}
 }
 
 func TestUpstreamCompressionStatsGzipAllowlist(t *testing.T) {
-	ResetUpstreamCompressionStatsForTest()
-	t.Cleanup(ResetUpstreamCompressionStatsForTest)
+	resetUpstreamCompressionStatsForTest()
+	t.Cleanup(resetUpstreamCompressionStatsForTest)
 	const host = "upstream.example"
 	svc := newGzipTestService(host)
 	body := gzipRepeatableJSON()

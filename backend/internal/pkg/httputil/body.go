@@ -221,10 +221,7 @@ func readRequestBodyChunksWithBudget(ctx context.Context, reader io.Reader, init
 		reserved += int64(chunkCapacity)
 		var chunk []byte
 		if chunkCapacity == requestBodyReadMaxInitCap && !(total == 0 && contentLength > 0 && contentLength < requestBodyReadMaxInitCap) {
-			chunk, _ = requestBodyChunkPool.Get().([]byte)
-			if len(chunk) != chunkCapacity {
-				chunk = make([]byte, chunkCapacity)
-			}
+			chunk = requestBodyChunkPool.Get().([]byte)
 			borrowed = append(borrowed, chunk)
 		} else {
 			chunk = make([]byte, chunkCapacity)
@@ -340,6 +337,8 @@ func decompressRequestBodyWithBudget(ctx context.Context, encoding string, raw [
 	case "zstd":
 		return decodeZstdRequest(ctx, raw, maxDecodedBytes)
 	case "gzip", "x-gzip":
+		// Detach the compressed request before returning the decoder to
+		// the pool. Close alone retains the underlying bytes.Reader.
 		src := bytes.NewReader(raw)
 		gr, _ := requestGzipReaderPool.Get().(*gzip.Reader)
 		var err error
@@ -351,7 +350,12 @@ func decompressRequestBodyWithBudget(ctx context.Context, encoding string, raw [
 		if err != nil {
 			return requestBodyBuffer{}, err
 		}
-		defer func() { _ = gr.Close(); src.Reset(nil); requestGzipReaderPool.Put(gr) }()
+		defer func() {
+			_ = gr.Close()
+			src.Reset(nil)
+			gr.Header = gzip.Header{}
+			requestGzipReaderPool.Put(gr)
+		}()
 		reader = gr
 	case "deflate":
 		zr, err := zlib.NewReader(bytes.NewReader(raw))

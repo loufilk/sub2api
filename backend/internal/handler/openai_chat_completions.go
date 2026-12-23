@@ -14,6 +14,7 @@ import (
 	middleware2 "github.com/Wei-Shaw/sub2api/internal/server/middleware"
 	"github.com/Wei-Shaw/sub2api/internal/service"
 	"github.com/gin-gonic/gin"
+
 	"go.uber.org/zap"
 )
 
@@ -413,8 +414,12 @@ func (h *OpenAIGatewayHandler) ChatCompletions(c *gin.Context) {
 		if h.handleOpenAIRPMForwardError(c, err, streamStarted, false) {
 			return
 		}
+		var cyberBlockBodyChat []byte
 		if service.GetOpsCyberPolicy(c) != nil {
-			h.recordCyberPolicyIfMarked(c, apiKey, account, subscription, reqModel, err != nil && result == nil, body, clientRequestedUsageFields(c, attemptPolicy.Mapping, reqModel, ""), service.HashUsageRequestPayload(body))
+			cyberBlockBodyChat = body
+		}
+		if service.GetOpsCyberPolicy(c) != nil {
+			h.recordCyberPolicyIfMarked(c, apiKey, account, subscription, reqModel, err != nil && result == nil, cyberBlockBodyChat, clientRequestedUsageFields(c, attemptPolicy.Mapping, reqModel, ""), service.HashUsageRequestPayload(body))
 		}
 		if service.GetOpsCyberPolicy(c) == nil && service.GetOpsOpenAISafety(c) != nil {
 			h.recordOpenAISafetyIfMarked(c, apiKey, account, reqModel, body)
@@ -483,7 +488,7 @@ func (h *OpenAIGatewayHandler) ChatCompletions(c *gin.Context) {
 		}
 		if err != nil {
 			if service.IsOpenAITurnAdmissionError(err) {
-				h.handleTurnAdmissionError(c, err, streamStarted)
+				h.handleAdmissionAfterSwitch(c, err, lastFailoverErr, switchCount, maxAccountSwitches, result, streamStarted)
 				return
 			}
 			if result != nil && result.ImageCount > 0 {

@@ -2,6 +2,7 @@ package service
 
 import (
 	"bytes"
+	"compress/gzip"
 	"context"
 	"io"
 	"net/http"
@@ -65,7 +66,6 @@ func BenchmarkDistillReplay_EndToEndChatForward_1370KB(b *testing.B) {
 		}
 	}
 }
-
 func BenchmarkDistillReplay_ZstdDecode_1370KB(b *testing.B) {
 	p := distillBenchmarkBody(b)
 	enc, err := zstd.NewWriter(nil, zstd.WithEncoderConcurrency(1))
@@ -82,5 +82,23 @@ func BenchmarkDistillReplay_ZstdDecode_1370KB(b *testing.B) {
 		if err != nil || len(decoded) != len(p) || i == 0 && !bytes.Equal(decoded, p) {
 			b.Fatalf("decode: %v length %d", err, len(decoded))
 		}
+	}
+}
+func BenchmarkDistillReplay_UpstreamGzip_1370KB(b *testing.B) {
+	p := distillBenchmarkBody(b)
+	b.ResetTimer()
+	for i := 0; i < b.N; i++ {
+		var buf bytes.Buffer
+		w, err := gzip.NewWriterLevel(&buf, gzip.BestSpeed)
+		if err != nil {
+			b.Fatal(err)
+		}
+		if _, err = w.Write(p); err != nil {
+			b.Fatal(err)
+		}
+		if err = w.Close(); err != nil {
+			b.Fatal(err)
+		}
+		b.ReportMetric(float64(buf.Len()), "wire-B/op")
 	}
 }

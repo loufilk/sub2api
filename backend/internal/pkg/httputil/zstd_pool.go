@@ -25,14 +25,8 @@ var requestZstdDecoderPool = sync.Pool{New: func() any {
 	return d
 }}
 
-func pooledRequestZstdDecoder() *zstd.Decoder {
-	d, ok := requestZstdDecoderPool.Get().(*zstd.Decoder)
-	if !ok {
-		panic("invalid zstd decoder pool entry")
-	}
-	return d
-}
-func releaseRequestZstdDecoder(d *zstd.Decoder) { _ = d.Reset(nil); requestZstdDecoderPool.Put(d) }
+func pooledRequestZstdDecoder() *zstd.Decoder   { return requestZstdDecoderPool.Get().(*zstd.Decoder) }
+func releaseRequestZstdDecoder(d *zstd.Decoder) { d.Reset(nil); requestZstdDecoderPool.Put(d) }
 
 func decodeZstdRequest(ctx context.Context, raw []byte, limit int64) (requestBodyBuffer, error) {
 	var hdr zstd.Header

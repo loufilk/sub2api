@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"strings"
 	"time"
+	"unsafe"
 )
 
 // ---------------------------------------------------------------------------
@@ -252,7 +253,12 @@ func ChatChunkToSSE(chunk ChatCompletionsChunk) (string, error) {
 	if err != nil {
 		return "", err
 	}
-	return "data: " + string(data) + "\n\n", nil
+	buf := make([]byte, 0, len(data)+8)
+	buf = append(buf, "data: "...)
+	buf = append(buf, data...)
+	buf = append(buf, '\n', '\n')
+	// The frame owns this fresh buffer. No mutable alias escapes or is pooled.
+	return unsafe.String(unsafe.SliceData(buf), len(buf)), nil
 }
 
 // --- internal handlers ---

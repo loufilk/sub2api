@@ -1679,7 +1679,7 @@ func (h *OpenAIGatewayHandler) Responses(c *gin.Context) {
 				return
 			}
 			if service.IsOpenAITurnAdmissionError(err) {
-				h.handleTurnAdmissionError(c, err, streamStarted)
+				h.handleAdmissionAfterSwitch(c, err, lastFailoverErr, switchCount, maxAccountSwitches, result, streamStarted)
 				return
 			}
 			if result != nil && result.ClientDisconnect {
@@ -2401,8 +2401,12 @@ func (h *OpenAIGatewayHandler) Messages(c *gin.Context) {
 		if h.handleOpenAIRPMForwardError(c, err, streamStarted, true) {
 			return
 		}
+		var cyberBlockBodyMsg []byte
 		if service.GetOpsCyberPolicy(c) != nil {
-			h.recordCyberPolicyIfMarked(c, apiKey, account, subscription, reqModel, err != nil && result == nil, body, clientRequestedUsageFields(c, attemptPolicyMsg.Mapping, reqModel, ""), getMessagesPayloadHash())
+			cyberBlockBodyMsg = body
+		}
+		if service.GetOpsCyberPolicy(c) != nil {
+			h.recordCyberPolicyIfMarked(c, apiKey, account, subscription, reqModel, err != nil && result == nil, cyberBlockBodyMsg, clientRequestedUsageFields(c, attemptPolicyMsg.Mapping, reqModel, ""), getMessagesPayloadHash())
 		}
 		if service.GetOpsCyberPolicy(c) == nil && service.GetOpsOpenAISafety(c) != nil {
 			h.recordOpenAISafetyIfMarked(c, apiKey, account, reqModel, body)

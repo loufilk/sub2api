@@ -70,18 +70,6 @@ func SnapshotUpstreamCompressionStats() map[string]UpstreamCompressionStatsSnaps
 	return out
 }
 
-// ResetUpstreamCompressionStatsForTest clears both codings between tests.
-func ResetUpstreamCompressionStatsForTest() {
-	for _, stats := range upstreamCompressionStats {
-		stats.attempts.Store(0)
-		stats.applied.Store(0)
-		stats.bypassed.Store(0)
-		stats.rawBytes.Store(0)
-		stats.compressedBytes.Store(0)
-		stats.durationNanos.Store(0)
-	}
-}
-
 func (stats *upstreamCompressionStatsCounters) record(start time.Time, rawBytes, compressedBytes int64) {
 	stats.attempts.Add(1)
 	if !start.IsZero() {

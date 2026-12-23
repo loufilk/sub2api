@@ -40,7 +40,7 @@ func ChatCompletionsToResponsesForAnthropic(req *ChatCompletionsRequest) (*Respo
 	return chatCompletionsToResponses(req, 0, true, true)
 }
 
-// ChatCompletionsToResponsesWithoutInput builds the header for direct wire assembly.
+// ChatCompletionsToResponsesWithoutInput leaves Input nil for direct wire assembly.
 func ChatCompletionsToResponsesWithoutInput(req *ChatCompletionsRequest, minOutputTokens int) (*ResponsesRequest, error) {
 	return chatCompletionsToResponses(req, minOutputTokens, false, false)
 }
@@ -60,8 +60,8 @@ func chatCompletionsToResponses(req *ChatCompletionsRequest, minOutputTokens int
 		if err != nil {
 			return nil, err
 		}
-
 	}
+
 	out := &ResponsesRequest{
 		Model:                 req.Model,
 		Instructions:          req.Instructions,
@@ -145,26 +145,98 @@ func chatCompletionsToResponses(req *ChatCompletionsRequest, minOutputTokens int
 	return out, nil
 }
 
+// ChatMessagesResponsesInputCapHint estimates the input array size for text turns.
+func ChatMessagesResponsesInputCapHint(msgs []ChatMessage) int {
+	capHint := 2
+	for _, m := range msgs {
+		capHint += len(m.Content) + 64
+	}
+	return capHint
+}
+
+// AppendChatMessagesResponsesInputJSON appends one input value. trustedPlainStrings
+// requires prevalidated UTF-8 JSON string tokens without \u escapes.
+func AppendChatMessagesResponsesInputJSON(dst []byte, msgs []ChatMessage, anthropicCache, trustedPlainStrings bool) ([]byte, error) {
+	b := dst
+	b = append(b, '[')
+	legacyIDs := legacyFunctionCallIDs{msgs: msgs}
+	first := true
+	for _, original := range msgs {
+		m := original
+		switch {
+		case m.Role == "assistant" && m.FunctionCall != nil && len(m.ToolCalls) == 0:
+			m.ToolCalls = []ChatToolCall{{ID: legacyIDs.assign(m.FunctionCall.Name), Type: "function", Function: *m.FunctionCall}}
+		case m.Role == "function" && m.ToolCallID == "":
+			m.ToolCallID = legacyIDs.claim(m.Name)
+		}
+		if len(m.Content) > 0 && m.Content[0] == '[' {
+			at := len(b)
+			if !first {
+				b = append(b, ',')
+			}
+			if fast, ok := appendPlainChatMessage(b, m); ok {
+				b, first = fast, false
+				continue
+			}
+			b = b[:at]
+		}
+		if isPlainChatRole(m.Role) {
+			raw := m.Content
+			ok := trustedPlainStrings && len(raw) > 0 && raw[0] == '"'
+			if !ok {
+				raw, ok = extractRawJSONStringLiteral(raw)
+			}
+			if len(m.Content) == 0 {
+				raw, ok = json.RawMessage(`""`), true
+			}
+			if ok {
+				if !first {
+					b = append(b, ',')
+				}
+				first = false
+				b = append(b, `{"type":"message","role":`...)
+				b = append(b, '"')
+				b = append(b, m.Role...)
+				b = append(b, '"')
+				b = append(b, `,"content":`...)
+				b = append(b, raw...)
+				b = append(b, '}')
+				continue
+			}
+		}
+		items, err := chatMessageToResponsesItems(m, anthropicCache)
+		if err != nil {
+			return nil, err
+		}
+		for _, item := range items {
+			raw, err := json.Marshal(item)
+			if err != nil {
+				return nil, err
+			}
+			if !first {
+				b = append(b, ',')
+			}
+			first = false
+			b = append(b, raw...)
+		}
+	}
+	if first {
+		// Match json.Marshal of the original nil item slice.
+		return append(dst, "null"...), nil
+	}
+	b = append(b, ']')
+	return json.RawMessage(b), nil
+}
+
 // marshalChatMessagesInput builds a single wire buffer. Only complex messages
 // need an intermediate typed slice. Preserve null for an empty conversion.
 func marshalChatMessagesInput(msgs []ChatMessage, anthropicCache bool) (json.RawMessage, error) {
-	return AppendChatMessagesResponsesInputJSON(make([]byte, 0, ChatMessagesResponsesInputCapHint(msgs)), msgs, anthropicCache, false)
-}
-
-// ChatMessagesResponsesInputCapHint estimates the wire space needed for text turns.
-func ChatMessagesResponsesInputCapHint(msgs []ChatMessage) int {
 	size := 2
 	for i := range msgs {
 		size += len(msgs[i].Content) + 100
 	}
-	return size
-}
-
-// AppendChatMessagesResponsesInputJSON shares the typed converter and legacy call
-// pairing with the regular bridge. Only the validated Chat scanner may mark
-// plain strings as trusted. All other messages use the canonical conversion.
-func AppendChatMessagesResponsesInputJSON(dst []byte, msgs []ChatMessage, anthropicCache, trustedPlainStrings bool) ([]byte, error) {
-	out := append(dst, '[')
+	out := make([]byte, 1, size)
+	out[0] = '['
 	legacyIDs := legacyFunctionCallIDs{msgs: msgs}
 	for _, m := range msgs {
 		switch {
@@ -178,16 +250,8 @@ func AppendChatMessagesResponsesInputJSON(dst []byte, msgs []ChatMessage, anthro
 			m.ToolCallID = legacyIDs.claim(m.Name)
 		}
 		start := len(out)
-		if start > len(dst)+1 {
+		if start > 1 {
 			out = append(out, ',')
-		}
-		if trustedPlainStrings && (m.Role == "system" || m.Role == "developer" || m.Role == "user") && len(m.Content) >= 2 && m.Content[0] == '"' {
-			out = append(out, `{"type":"message","role":"`...)
-			out = append(out, m.Role...)
-			out = append(out, `","content":`...)
-			out = append(out, m.Content...)
-			out = append(out, '}')
-			continue
 		}
 		if fast, ok := appendPlainChatMessage(out, m); ok {
 			out = fast
@@ -212,8 +276,8 @@ func AppendChatMessagesResponsesInputJSON(dst []byte, msgs []ChatMessage, anthro
 			out = append(out, raw...)
 		}
 	}
-	if len(out) == len(dst)+1 {
-		return append(dst, "null"...), nil
+	if len(out) == 1 {
+		return json.RawMessage("null"), nil
 	}
 	return append(out, ']'), nil
 }
