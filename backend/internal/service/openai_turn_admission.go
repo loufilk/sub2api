@@ -42,7 +42,12 @@ func IsOpenAITurnAdmissionError(err error) bool {
 // unmarked: an earlier send may already have executed the request.
 func markOpenAIInitialAdmissionError(err error) error {
 	var denied *OpenAITurnAdmissionError
-	if !errors.As(err, &denied) || denied.Reason != "account_binding_changed" {
+	if !errors.As(err, &denied) {
+		return err
+	}
+	// A concurrent request can park this account between selection and the
+	// first send. Only this entry check can authorize another selection.
+	if denied.Reason != "account_binding_changed" && denied.Reason != "account_runtime_blocked" {
 		return err
 	}
 	copy := *denied

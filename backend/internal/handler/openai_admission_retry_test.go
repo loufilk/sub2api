@@ -277,3 +277,40 @@ func TestOpenAIInitialAdmissionCannotReplayContinuationOrOutput(t *testing.T) {
 		})
 	}
 }
+
+func TestOpenAIInitialAdmissionRuntimeBlockAfterSelection(t *testing.T) {
+	for _, chat := range []bool{false, true} {
+		for _, budget := range []int{0, 1} {
+			t.Run(fmt.Sprintf("chat=%t/switches=%d", chat, budget), func(t *testing.T) {
+				repo := &initialAdmissionRepo{}
+				upstream := &excelBPSFailoverUpstream{answer: func(int) *http.Response { return excelBPSCompleted() }}
+				h := newInitialAdmissionHandler(t, repo, upstream)
+				h.maxAccountSwitches = budget
+				repo.onRead = func() {
+					repo.onRead = nil
+					h.gatewayService.BlockAccountScheduling(&repo.accounts[0], time.Now().Add(time.Minute), "synthetic quota cooldown")
+				}
+				c, w := newExcelBPSFailoverTestContext(t.Context(), false)
+				if chat {
+					body := `{"model":"gpt-6-astra","messages":[{"role":"user","content":"hello"}]}`
+					c.Request.URL.Path = "/v1/chat/completions"
+					c.Request.Body = io.NopCloser(strings.NewReader(body))
+					c.Request.ContentLength = int64(len(body))
+					h.ChatCompletions(c)
+				} else {
+					h.Responses(c)
+				}
+				if budget == 0 {
+					require.Empty(t, upstream.calls())
+					require.Equal(t, http.StatusServiceUnavailable, w.Code)
+				} else {
+					require.Equal(t, []int64{2}, upstream.calls())
+					require.Equal(t, http.StatusOK, w.Code)
+				}
+				repo.slots.mu.Lock()
+				defer repo.slots.mu.Unlock()
+				require.Equal(t, repo.slots.accountAcquireCalls, repo.slots.accountReleaseCalls)
+			})
+		}
+	}
+}
