@@ -2,7 +2,6 @@ package repository
 
 import (
 	"bytes"
-	"compress/gzip"
 	"context"
 	"io"
 	"log/slog"
@@ -11,11 +10,13 @@ import (
 	"regexp"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/Wei-Shaw/sub2api/internal/config"
 	"github.com/Wei-Shaw/sub2api/internal/requestcapture"
 	"github.com/Wei-Shaw/sub2api/internal/service"
+	"github.com/klauspost/compress/gzip"
 	"github.com/klauspost/compress/zstd"
 	"golang.org/x/net/http/httpguts"
 )
@@ -30,6 +31,69 @@ type upstreamRequestCompressionTransport struct {
 	rules     []config.UpstreamRequestCompressionRule
 	codexMode string
 	cooldowns *sync.Map
+}
+
+// UpstreamCompressionStatsSnapshot counts decisions for one coding. Byte totals
+// cover applied encodings only. Duration includes unsuccessful compression work.
+type UpstreamCompressionStatsSnapshot struct {
+	Attempts        uint64
+	Applied         uint64
+	Bypassed        uint64
+	RawBytes        uint64
+	CompressedBytes uint64
+	DurationNanos   uint64
+}
+
+type upstreamCompressionStatsCounters struct {
+	attempts, applied, bypassed              atomic.Uint64
+	rawBytes, compressedBytes, durationNanos atomic.Uint64
+}
+
+var upstreamCompressionStats = map[string]*upstreamCompressionStatsCounters{
+	"gzip": {},
+	"zstd": {},
+}
+
+// SnapshotUpstreamCompressionStats reads each counter independently.
+func SnapshotUpstreamCompressionStats() map[string]UpstreamCompressionStatsSnapshot {
+	out := make(map[string]UpstreamCompressionStatsSnapshot, len(upstreamCompressionStats))
+	for coding, stats := range upstreamCompressionStats {
+		out[coding] = UpstreamCompressionStatsSnapshot{
+			Attempts:        stats.attempts.Load(),
+			Applied:         stats.applied.Load(),
+			Bypassed:        stats.bypassed.Load(),
+			RawBytes:        stats.rawBytes.Load(),
+			CompressedBytes: stats.compressedBytes.Load(),
+			DurationNanos:   stats.durationNanos.Load(),
+		}
+	}
+	return out
+}
+
+// ResetUpstreamCompressionStatsForTest clears both codings between tests.
+func ResetUpstreamCompressionStatsForTest() {
+	for _, stats := range upstreamCompressionStats {
+		stats.attempts.Store(0)
+		stats.applied.Store(0)
+		stats.bypassed.Store(0)
+		stats.rawBytes.Store(0)
+		stats.compressedBytes.Store(0)
+		stats.durationNanos.Store(0)
+	}
+}
+
+func (stats *upstreamCompressionStatsCounters) record(start time.Time, rawBytes, compressedBytes int64) {
+	stats.attempts.Add(1)
+	if !start.IsZero() {
+		stats.durationNanos.Add(uint64(time.Since(start)))
+	}
+	if compressedBytes == 0 {
+		stats.bypassed.Add(1)
+		return
+	}
+	stats.applied.Add(1)
+	stats.rawBytes.Add(uint64(rawBytes))
+	stats.compressedBytes.Add(uint64(compressedBytes))
 }
 
 type compressionRejection struct {
@@ -54,7 +118,12 @@ func (t *upstreamRequestCompressionTransport) RoundTrip(req *http.Request) (*htt
 	}
 	origin := req.URL.Scheme + "://" + req.URL.Host
 	coding := t.coding(req, origin)
-	if (coding != "zstd" && coding != "gzip") || !canCompressUpstreamRequest(req) {
+	stats := upstreamCompressionStats[coding]
+	if stats == nil {
+		return t.base.RoundTrip(req)
+	}
+	if !canCompressUpstreamRequest(req) {
+		stats.record(time.Time{}, 0, 0)
 		return t.base.RoundTrip(req)
 	}
 	key := strings.ToLower(origin) + " " + coding
@@ -62,21 +131,31 @@ func (t *upstreamRequestCompressionTransport) RoundTrip(req *http.Request) (*htt
 		if entry, ok := t.cooldowns.Load(key); ok {
 			rejection, ok := entry.(compressionRejection)
 			if ok && rejection.path == req.URL.EscapedPath() && time.Now().Before(rejection.until) {
+				stats.record(time.Time{}, 0, 0)
 				return t.base.RoundTrip(req)
 			}
 		}
 	}
 
-	var compressed bytes.Buffer
-	if !compressUpstreamRequestBody(req, coding, &compressed) || int64(compressed.Len()) >= req.ContentLength {
+	compressed, _ := upstreamCompressionBufferPool.Get().(*bytes.Buffer)
+	if compressed == nil {
+		compressed = new(bytes.Buffer)
+	}
+	compressed.Reset()
+	start := time.Now()
+	if !compressUpstreamRequestBody(req, coding, compressed) || int64(compressed.Len()) >= req.ContentLength {
+		stats.record(start, 0, 0)
+		returnCompressionBuffer(compressed)
 		return t.base.RoundTrip(req)
 	}
+	stats.record(start, req.ContentLength, int64(compressed.Len()))
+	encoded := bytes.Clone(compressed.Bytes())
+	returnCompressionBuffer(compressed)
 
 	// Apply the encoding per physical send. Redirects and provider fallbacks
 	// continue to see the original body and re-evaluate the destination rule.
 	defer func() { _ = req.Body.Close() }()
 	wire := req.Clone(req.Context())
-	encoded := compressed.Bytes()
 	wire.GetBody = func() (io.ReadCloser, error) { return io.NopCloser(bytes.NewReader(encoded)), nil }
 	wire.Body, _ = wire.GetBody()
 	wire.ContentLength = int64(len(encoded))
@@ -218,7 +297,16 @@ var (
 			return w
 		},
 	}
+	upstreamCompressionBufferPool = sync.Pool{New: func() any { return new(bytes.Buffer) }}
+	upstreamCopyBufferPool        = sync.Pool{New: func() any { return new([32 << 10]byte) }}
 )
+
+func returnCompressionBuffer(b *bytes.Buffer) {
+	b.Reset()
+	if b.Cap() <= 4<<20 {
+		upstreamCompressionBufferPool.Put(b)
+	}
+}
 
 func compressUpstreamRequestBody(req *http.Request, coding string, dst io.Writer) bool {
 	if req.Context().Err() != nil {
@@ -229,6 +317,14 @@ func compressUpstreamRequestBody(req *http.Request, coding string, dst io.Writer
 		return false
 	}
 	defer func() { _ = src.Close() }()
+	copyBuffer, _ := upstreamCopyBufferPool.Get().(*[32 << 10]byte)
+	if copyBuffer == nil {
+		copyBuffer = new([32 << 10]byte)
+	}
+	defer upstreamCopyBufferPool.Put(copyBuffer)
+	copyBody := func(dst io.Writer, reader io.Reader) (int64, error) {
+		return io.CopyBuffer(dst, io.LimitReader(upstreamCompressionReader{req.Context(), reader}, req.ContentLength+1), copyBuffer[:])
+	}
 	switch coding {
 	case "gzip":
 		gw, _ := upstreamGzipWriterPool.Get().(*gzip.Writer)
@@ -240,7 +336,7 @@ func compressUpstreamRequestBody(req *http.Request, coding string, dst io.Writer
 		} else {
 			gw.Reset(dst)
 		}
-		n, copyErr := io.Copy(gw, io.LimitReader(upstreamCompressionReader{req.Context(), src}, req.ContentLength+1))
+		n, copyErr := copyBody(gw, src)
 		closeErr := gw.Close()
 		gw.Reset(io.Discard)
 		upstreamGzipWriterPool.Put(gw)
@@ -255,7 +351,7 @@ func compressUpstreamRequestBody(req *http.Request, coding string, dst io.Writer
 		} else {
 			zw.Reset(dst)
 		}
-		n, copyErr := io.Copy(zw, io.LimitReader(upstreamCompressionReader{req.Context(), src}, req.ContentLength+1))
+		n, copyErr := copyBody(zw, src)
 		closeErr := zw.Close()
 		zw.Reset(io.Discard)
 		upstreamZstdWriterPool.Put(zw)
