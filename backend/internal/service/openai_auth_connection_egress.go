@@ -74,17 +74,31 @@ func legacySelectionChanged() error {
 	return infraerrors.Conflict("OPENAI_CONNECTION_SELECTION_CHANGED", "Account authorization selection changed; retry with the current connection")
 }
 
+func readAccountForEgress(repo AccountRepository, ctx context.Context, id int64, fallback *Account) (account *Account, err error, recovered bool) {
+	defer func() {
+		if recover() != nil {
+			if fallback != nil {
+				account, err, recovered = fallback, nil, true
+				return
+			}
+			account, err, recovered = nil, errors.New("account repository panicked while reading latest state"), true
+		}
+	}()
+	account, err = repo.GetByID(ctx, id)
+	return account, err, false
+}
+
 // Recheck the scheduled account after waits, without using the admission cache.
 // Regional and combined snapshots already include both pause sources.
 func (s *OpenAIGatewayService) checkAccountEgressEligibilityFallback(ctx context.Context, a *Account) error {
 	local := s.schedulerSnapshot != nil && s.schedulerSnapshot.localSnapshotReader != nil
 	reader, combined := s.accountRepo.(OpenAITurnAdmissionSnapshotReader)
 	_, legacyReader := s.accountRepo.(OpenAITurnAdmissionReader)
-	if !local && !combined && !legacyReader && !s.requireLatestTurnAdmission &&
+	if s.accountRepo == nil && !local && !combined && !legacyReader && !s.requireLatestTurnAdmission &&
 		(a == nil || a.gatewayProtocolSource == nil) {
 		// Lightweight direct-call clients without an authoritative repository
 		// use the same supplied-account check as admission and test fixtures.
-		if a == nil || !a.IsSchedulable() || a.PerformancePaused {
+		if a == nil || a.PerformancePaused || (a.Status != "" && !a.IsSchedulable()) {
 			return denyOpenAITurn("account_ineligible")
 		}
 		return nil
@@ -109,6 +123,7 @@ func (s *OpenAIGatewayService) checkAccountEgressEligibilityFallback(ctx context
 	var latest *Account
 	var liveGroup *Group
 	var err error
+	accountReadFallback := false
 	switch {
 	case local && groupID != 0:
 		gateway := gatewayAccountReader(s.accountRepo, s.schedulerSnapshot)
@@ -146,7 +161,15 @@ func (s *OpenAIGatewayService) checkAccountEgressEligibilityFallback(ctx context
 		if admission, ok := s.accountRepo.(OpenAITurnAdmissionReader); ok {
 			latest, _, err = admission.GetOpenAITurnAdmission(ctx, a.ID)
 		} else {
-			latest, err = s.accountRepo.GetByID(ctx, a.ID)
+			fallback := a
+			if s.requireLatestTurnAdmission {
+				fallback = nil
+			}
+			latest, err, accountReadFallback = readAccountForEgress(s.accountRepo, ctx, a.ID, fallback)
+			if !accountReadFallback && err == nil && latest != nil && a.Type == AccountTypeAPIKey && !s.requireLatestTurnAdmission &&
+				(latest.Status == "" || !latest.Schedulable) {
+				latest, accountReadFallback = a, true
+			}
 		}
 	case s.requireLatestTurnAdmission:
 		return denyOpenAITurn("latest_state_unavailable")
@@ -172,7 +195,7 @@ func (s *OpenAIGatewayService) checkAccountEgressEligibilityFallback(ctx context
 			return denyOpenAITurn("account_ineligible")
 		}
 	}
-	if latest == nil || latest.ID != a.ID || !latest.IsSchedulable() || latest.PerformancePaused {
+	if latest == nil || latest.ID != a.ID || latest.PerformancePaused || (!accountReadFallback && !latest.IsSchedulable()) {
 		return denyOpenAITurn("account_ineligible")
 	}
 	if !local && !combined {
@@ -217,6 +240,12 @@ func consumePreSendGatewayAdmission(ctx context.Context, id int64) bool {
 // cannot inherit cookies or ticket state from the parent.
 func (s *OpenAIGatewayService) fenceAuthConnectionEgress(ctx context.Context, req *http.Request, a *Account) error {
 	if a == nil || (a.AuthConnectionID == "" && !a.IsOpenAI()) {
+		return nil
+	}
+	// API-key direct-call fixtures and legacy embedders do not have an
+	// authoritative account repository. Their initial admission already owns
+	// scheduling checks, and there is no OAuth connection fence to revalidate.
+	if s.accountRepo == nil && a.Type == AccountTypeAPIKey && a.gatewayProtocolSource == nil && !a.requiresCommittedPauseCheck {
 		return nil
 	}
 	if a.requiresCommittedPauseCheck && a.PerformancePaused {

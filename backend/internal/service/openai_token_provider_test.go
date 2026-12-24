@@ -1095,6 +1095,19 @@ func TestOpenAIAuthConnectionEgressFallback(t *testing.T) {
 	require.NoError(t, send())
 }
 
+func TestOpenAIAuthConnectionEgressFallbackAllowsUnhydratedDirectAccount(t *testing.T) {
+	gateway := &OpenAIGatewayService{}
+	account := &Account{ID: 43, Platform: PlatformOpenAI, Type: AccountTypeOAuth}
+
+	require.NoError(t, gateway.fenceAuthConnectionEgress(t.Context(), nil, account))
+	account.PerformancePaused = true
+	requireEgressDenial(t, gateway.fenceAuthConnectionEgress(t.Context(), nil, account), "account_ineligible")
+	account.PerformancePaused = false
+	account.Status = StatusActive
+	account.Schedulable = false
+	requireEgressDenial(t, gateway.fenceAuthConnectionEgress(t.Context(), nil, account), "account_ineligible")
+}
+
 func TestOpenAIAuthConnectionEgressPauseSources(t *testing.T) {
 	a := &Account{ID: 42, Platform: PlatformOpenAI, Type: AccountTypeOAuth, Status: StatusActive, Schedulable: true}
 	latest := *a
