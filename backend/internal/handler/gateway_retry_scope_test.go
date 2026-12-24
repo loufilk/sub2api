@@ -130,16 +130,19 @@ func TestGateway429TerminalPolicyDoesNotReserveReplay(t *testing.T) {
 func TestGateway429OAuthQuotaHintOnlyAppliesToExhaustedAccount(t *testing.T) {
 	for _, route := range []string{"chat", "responses"} {
 		for _, tc := range []struct {
-			name  string
-			limit int
-			body  string
-			code  int
-			calls []int64
+			name        string
+			limit       int
+			body        string
+			code        int
+			calls       []int64
+			replacement string
 		}{
-			{"quota", 1, `{"error":{"type":"usage_limit_reached"}}`, 200, []int64{1, 2}},
-			{"unknown", 1, `{"error":{"message":"please retry later"}}`, 429, []int64{1}},
-			{"disabled", 0, `{"error":{"type":"usage_limit_reached"}}`, 429, []int64{1}},
-			{"provider", 1, `{"error":{"code":"rate_limit_exceeded"}}`, 429, []int64{1}},
+			{"quota", 1, `{"error":{"type":"usage_limit_reached"}}`, 200, []int64{1, 2}, ""},
+			{"paused replacement", 1, `{"error":{"type":"usage_limit_reached"}}`, 503, []int64{1}, "paused"},
+			{"cooling replacement", 1, `{"error":{"type":"usage_limit_reached"}}`, 429, []int64{1}, "cooldown"},
+			{"unknown", 1, `{"error":{"message":"please retry later"}}`, 429, []int64{1}, ""},
+			{"disabled", 0, `{"error":{"type":"usage_limit_reached"}}`, 429, []int64{1}, ""},
+			{"provider", 1, `{"error":{"code":"rate_limit_exceeded"}}`, 429, []int64{1}, ""},
 		} {
 			t.Run(route+"/"+tc.name, func(t *testing.T) {
 				ctx, cancel := context.WithTimeout(t.Context(), 3*time.Second)
@@ -158,6 +161,20 @@ func TestGateway429OAuthQuotaHintOnlyAppliesToExhaustedAccount(t *testing.T) {
 				for i := range repo.accounts {
 					repo.accounts[i].Extra = nil
 				}
+				if tc.replacement != "" {
+					// Change eligibility after selection. Only a route cooldown is a
+					// retryable initial rejection. A policy pause must stay terminal.
+					h.maxAccountSwitches = 1
+					repo.onRead = func() {
+						if repo.initialReads[len(repo.initialReads)-1] == 2 {
+							if tc.replacement == "paused" {
+								repo.accounts[1].PerformancePaused = true
+							} else {
+								h.gatewayService.BlockAccountScheduling(&repo.accounts[1], time.Now().Add(time.Minute), "concurrent cooldown")
+							}
+						}
+					}
+				}
 				c, w := newExcelBPSFailoverTestContext(ctx, false)
 				if route == "chat" {
 					body := `{"model":"gpt-6-astra","messages":[{"role":"user","content":"hello"}]}`
@@ -171,6 +188,17 @@ func TestGateway429OAuthQuotaHintOnlyAppliesToExhaustedAccount(t *testing.T) {
 				require.NoError(t, ctx.Err())
 				require.Equal(t, tc.calls, upstream.calls())
 				require.Equal(t, tc.code, w.Code)
+				if tc.replacement != "" {
+					require.Contains(t, repo.initialReads, int64(2))
+					if tc.replacement == "paused" {
+						require.Contains(t, w.Body.String(), "admission_unavailable")
+					} else {
+						require.Contains(t, w.Body.String(), "rate_limit_error")
+					}
+					repo.slots.mu.Lock()
+					defer repo.slots.mu.Unlock()
+					require.Equal(t, repo.slots.accountAcquireCalls, repo.slots.accountReleaseCalls)
+				}
 				require.False(t, service.AllowGateway429Retry(ctx, 429, nil, nil))
 			})
 		}
