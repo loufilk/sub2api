@@ -77,6 +77,36 @@ func parseChatRequestForBridge(body []byte, platform string, req *apicompat.Chat
 	return nil
 }
 
+// Keep the inbound envelope on Gin across attempts, even when the caller
+// derives a fresh forwarding context independently of c.Request.
+func chatRequestContext(ctx context.Context, c *gin.Context, body []byte) (context.Context, string) {
+	env := OpenAIRequestEnvelopeFromGin(c, body)
+	attached := OpenAIRequestEnvelopeFor(ctx, body)
+	if env == nil {
+		env = attached
+		if env == nil {
+			env, _ = ParseOpenAIRequestEnvelope(body)
+		}
+		if c != nil && env != nil {
+			c.Set(envelopeGinKey, env)
+		}
+	}
+	if env != nil {
+		if attached != env {
+			ctx = WithOpenAIRequestEnvelope(ctx, env)
+		}
+		if env.ModelValid {
+			return ctx, env.Model
+		}
+	}
+	return ctx, gjson.GetBytes(body, "model").String()
+}
+
+func observedChatRequestContext(ctx context.Context, c *gin.Context, body []byte) (context.Context, string) {
+	ctx, model := chatRequestContext(ctx, c, body)
+	return WithObservationRequestEffort(ctx, body), model
+}
+
 // ForwardAsChatCompletions accepts a Chat Completions request body, converts it
 // to OpenAI Responses API format, forwards to the OpenAI upstream, and converts
 // the response back to Chat Completions format.
@@ -99,21 +129,24 @@ func (s *OpenAIGatewayService) ForwardAsChatCompletions(
 	promptCacheKey string,
 	defaultMappedModel string,
 ) (*OpenAIForwardResult, error) {
+	ctx, reqModel := observedChatRequestContext(ctx, c, body)
 	if account.gatewayProtocolsPending() {
-		view, err := s.gatewayProtocolAccount(ctx, account, "openai", gatewayProtocolBodyModel(body))
+		selectionModel := reqModel
+		if env := OpenAIRequestEnvelopeFor(ctx, body); env == nil || !env.ModelValid || env.gatewayModelNeedsFallback {
+			selectionModel = gatewayProtocolBodyModel(body)
+		}
+		view, err := s.chatGatewaySelectionView(ctx, account, selectionModel)
 		if err != nil {
 			return nil, err
 		}
 		account = view
 	}
 
-	reqModel := gjson.GetBytes(body, "model").String()
 	admittedCtx, admissionErr := s.beginPriorityLatencyTurn(ctx, c, account, reqModel)
 	if admissionErr != nil {
 		return nil, admissionErr
 	}
 	ctx = admittedCtx
-	ctx = WithObservationRequestEffort(ctx, body)
 	ctx, errorScope := withPriorityAttemptScope(ctx, reqModel, "/v1/chat/completions")
 	meterCtx, finish, err := s.beginRegionalMeter(ctx, c, account, body)
 	if err != nil {
@@ -141,18 +174,21 @@ func (s *OpenAIGatewayService) forwardAsChatCompletions(
 	defaultMappedModel string,
 	compatPromptCacheTenantIsolated bool,
 ) (result *OpenAIForwardResult, resultErr error) {
-	return s.forwardChatWithModel(ctx, c, account, body, gjson.GetBytes(body, "model").String(), promptCacheKey, defaultMappedModel, compatPromptCacheTenantIsolated)
+	ctx, reqModel := chatRequestContext(ctx, c, body)
+	return s.forwardChatWithModel(ctx, c, account, body, reqModel, promptCacheKey, defaultMappedModel, compatPromptCacheTenantIsolated)
 }
 
 func (s *OpenAIGatewayService) forwardChatWithModel(
 	ctx context.Context, c *gin.Context, account *Account, body []byte,
 	reqModel, promptCacheKey, defaultMappedModel string, compatPromptCacheTenantIsolated bool,
 ) (result *OpenAIForwardResult, resultErr error) {
-	latest, admissionErr := s.admitOpenAITurn(
+	var attempt openAIForwardAttempt
+	latest, admissionErr := s.admitOpenAIForwardTurn(
 		context.WithoutCancel(ctx),
 		c,
 		account,
 		reqModel,
+		&attempt,
 	)
 	if admissionErr != nil {
 		if !agentIdentityTaskRecoveryWasTried(ctx) {
@@ -164,7 +200,7 @@ func (s *OpenAIGatewayService) forwardChatWithModel(
 	// Alias normalization must follow the payload shape: Responses-shaped
 	// Chat requests may bypass the typed converter and go straight upstream.
 	// Envelope keys are case-sensitive, so an absent "messages" may still be "Messages".
-	env := OpenAIRequestEnvelopeFromGin(c, body)
+	env := OpenAIRequestEnvelopeFor(ctx, body)
 	isResponsesShape := (env == nil || !env.HasMessages || env.HasInput) && chatUsesResponsesShape(body)
 	effortPath := "reasoning_effort"
 	if isResponsesShape {
@@ -186,6 +222,12 @@ func (s *OpenAIGatewayService) forwardChatWithModel(
 		}
 	}
 	body = filterDeepSeekRequest(body, account)
+	// Qwen and DeepSeek rewrites are attempt-local. Preserve the original
+	// observation and Gin cache for retries with a different account.
+	if env != nil && !env.MatchesBody(body) {
+		rewritten, _ := ParseOpenAIRequestEnvelope(body)
+		ctx = WithOpenAIRequestEnvelope(ctx, rewritten)
+	}
 	rememberOpenCodeInboundBody(c, body)
 	defer beginNativeSearchObservation(ctx, c, account)()
 	ClearActualOpenAIUpstreamEndpoint(c)
@@ -416,21 +458,23 @@ func (s *OpenAIGatewayService) forwardChatWithModel(
 		}
 	}
 
-	logFields := []zap.Field{
-		zap.Int64("account_id", account.ID),
-		zap.String("original_model", originalModel),
-		zap.String("billing_model", billingModel),
-		zap.String("upstream_model", upstreamModel),
-		zap.Bool("stream", clientStream),
-		zap.Bool("responses_shape", isResponsesShape),
+	if ce := logger.L().Check(zap.DebugLevel, "openai chat_completions: model mapping applied"); ce != nil {
+		logFields := []zap.Field{
+			zap.Int64("account_id", account.ID),
+			zap.String("original_model", originalModel),
+			zap.String("billing_model", billingModel),
+			zap.String("upstream_model", upstreamModel),
+			zap.Bool("stream", clientStream),
+			zap.Bool("responses_shape", isResponsesShape),
+		}
+		if compatPromptCacheInjected {
+			logFields = append(logFields,
+				zap.Bool("compat_prompt_cache_key_injected", true),
+				zap.String("compat_prompt_cache_key_sha256", hashSensitiveValueForLog(promptCacheKey)),
+			)
+		}
+		ce.Write(logFields...)
 	}
-	if compatPromptCacheInjected {
-		logFields = append(logFields,
-			zap.Bool("compat_prompt_cache_key_injected", true),
-			zap.String("compat_prompt_cache_key_sha256", hashSensitiveValueForLog(promptCacheKey)),
-		)
-	}
-	logger.L().Debug("openai chat_completions: model mapping applied", logFields...)
 
 	if isResponsesShape {
 		if account.UsesOpenAICodexProtocol() {
@@ -509,14 +553,7 @@ func (s *OpenAIGatewayService) forwardChatWithModel(
 	}
 
 	// 5. Get access token
-	if account.gatewayProtocolSource != nil {
-		latest, err := s.admitOpenAITurn(ctx, c, account, upstreamModel, responsesBody)
-		if err != nil {
-			return nil, err
-		}
-		account = latest
-	}
-	token, _, err := s.GetAccessToken(ctx, account)
+	token, _, err := s.getForwardingAccessToken(ctx, account, attempt)
 	if err != nil {
 		return nil, fmt.Errorf("get access token: %w", err)
 	}
@@ -550,6 +587,20 @@ func (s *OpenAIGatewayService) forwardChatWithModel(
 		}
 	}
 
+	// Recheck the relay identity, binding and pause after request construction.
+	// Each physical send still checks policy after proxy and priority waits.
+	if account.gatewayProtocolSource != nil {
+		var final openAIForwardAttempt
+		latest, err := s.admitOpenAIForwardTurn(ctx, c, account, upstreamModel, &final, responsesBody)
+		if err != nil {
+			return nil, err
+		}
+		account = latest
+		if final.gatewayPolicyChecked {
+			upstreamReq = upstreamReq.WithContext(withPreSendGatewayAdmitted(upstreamReq.Context(), account.ID))
+		}
+	}
+
 	// 7. Send request
 	proxyURL := ""
 	if account.ProxyID != nil && account.Proxy != nil {
@@ -557,6 +608,9 @@ func (s *OpenAIGatewayService) forwardChatWithModel(
 	}
 	resp, err := s.doOpenAIUpstream(upstreamReq, proxyURL, account)
 	if err != nil {
+		if IsOpenAITurnAdmissionError(err) || isAuthConnectionRejection(err) {
+			return nil, err
+		}
 		return nil, s.handleOpenAIUpstreamTransportError(ctx, c, account, err, false)
 	}
 	defer func() {
@@ -959,7 +1013,7 @@ func (s *OpenAIGatewayService) handleChatBufferedStreamingResponse(
 	}
 	priorModels.apply(observer)
 	observer.Observe(finalResponse.Model, true)
-	if finalResponse.Usage != nil && c.Request != nil {
+	if finalResponse.Usage != nil && c.Request != nil && regionalMeterAttemptFrom(c.Request.Context()) != nil {
 		raw, _ := json.Marshal(finalResponse)
 		regionalMeterObserveUsage(c.Request.Context(), raw, "json")
 	}
@@ -1224,26 +1278,26 @@ func (s *OpenAIGatewayService) handleChatStreamingResponse(
 	}
 
 	processDataLine := func(payload string) bool {
-		payload = string(restoreCodexToolNamesFromContext(c, []byte(payload)))
+		payloadBytes := restoreCodexToolNamesFromContext(c, []byte(payload))
 		if countSearch {
-			searchCount += countGrokNativeSearchCallsInSSEDataDedup([]byte(payload), streamSearchSeen)
-			searchCount = grokSearchCountWithTerminalUsage(searchCount, []byte(payload))
+			searchCount += countGrokNativeSearchCallsInSSEDataDedup(payloadBytes, streamSearchSeen)
+			searchCount = grokSearchCountWithTerminalUsage(searchCount, payloadBytes)
 		}
 
 		var event apicompat.ResponsesStreamEvent
-		if err := json.Unmarshal([]byte(payload), &event); err != nil {
+		if err := json.Unmarshal(payloadBytes, &event); err != nil {
 			logger.L().Warn("openai chat_completions stream: failed to parse event",
 				zap.Error(err),
 				zap.String("request_id", requestID),
 			)
 			return false
 		}
-		observer.ObserveOpenAI([]byte(payload), event.Type)
+		observer.ObserveOpenAI(payloadBytes, event.Type)
 		if c.Request != nil {
-			regionalMeterObserveUsage(c.Request.Context(), []byte(payload), event.Type)
+			regionalMeterObserveUsage(c.Request.Context(), payloadBytes, event.Type)
 		}
-		refusalDetector.ObservePayload([]byte(payload))
-		s.parseSSEUsageBytesWithType([]byte(payload), event.Type, &usage)
+		refusalDetector.ObservePayload(payloadBytes)
+		s.parseSSEUsageBytesWithType(payloadBytes, event.Type, &usage)
 
 		isTerminalEvent := isOpenAICompatResponsesTerminalEvent(event.Type)
 		if isTerminalEvent {
@@ -1256,10 +1310,9 @@ func (s *OpenAIGatewayService) handleChatStreamingResponse(
 			}
 		}
 		if strings.TrimSpace(event.Type) == "response.incomplete" {
-			MarkOpenAIUpstreamSafetyEvent(c, http.StatusOK, []byte(payload), resp.Header.Get("x-request-id"))
+			MarkOpenAIUpstreamSafetyEvent(c, http.StatusOK, payloadBytes, resp.Header.Get("x-request-id"))
 		}
 		if strings.TrimSpace(event.Type) == "response.failed" || strings.TrimSpace(event.Type) == "error" {
-			payloadBytes := []byte(payload)
 			message := extractOpenAISSEErrorMessage(payloadBytes)
 			if hit, code, msg := detectOpenAICyberPolicy(payloadBytes); hit {
 				// cyber_policy 致命且不可重试：不 failover。下发标准 error chunk +

@@ -30,10 +30,146 @@ func filterDeepSeekRequestObject(body []byte, account *Account, omitEmptyTools b
 	return body
 }
 
+const maxDeepSeekNamespaceDepth = 32
+
+// Each active array needs just one item's state. Its discriminator can
+// follow its child tools, and duplicate fields contribute independently.
+type deepSeekScanArray struct {
+	depth                      int
+	kind                       deepSeekScanKind
+	possible                   bool
+	inItem, eligible, children bool
+}
+
+type deepSeekScanKind uint8
+
+const (
+	deepSeekMessages deepSeekScanKind = iota + 1
+	deepSeekInput
+	deepSeekTools
+)
+
+// Only a complete, unambiguous walk can rule out a rewrite. Keep all
+// mutation and protocol-specific decisions in the gjson/sjson path.
+func scanDeepSeekObjectFast(body []byte, deepseek, catalogsOnly bool) (skip, hasResponse bool) {
+	start := skipOpenAIWSJSONSpace(body, 0)
+	if start == len(body) || body[start] != '{' {
+		return false, false
+	}
+	skip = true
+	// An optional history array followed by tools levels 0 through the cutoff.
+	var arrays [maxDeepSeekNamespaceDepth + 2]deepSeekScanArray
+	stack := arrays[:0]
+	enter := func(m jsonMetaMember, open byte) bool {
+		if !skip || deepseek || m.escapedKey {
+			return false
+		}
+		var next deepSeekScanArray
+		if len(stack) == 0 {
+			if open != '[' {
+				return false
+			}
+			switch {
+			case strings.EqualFold(m.key, "tools"):
+				next.kind = deepSeekTools
+			case strings.EqualFold(m.key, "messages"):
+				next.kind = deepSeekMessages
+			case strings.EqualFold(m.key, "input"):
+				next.kind = deepSeekInput
+			default:
+				return false
+			}
+		} else {
+			a := &stack[len(stack)-1]
+			if a.possible {
+				return false
+			}
+			if !a.inItem {
+				if open != '{' {
+					return false
+				}
+				a.inItem, a.eligible, a.children = true, false, false
+				return true
+			}
+			if open != '[' || a.children {
+				return false
+			}
+			if !strings.EqualFold(m.key, "tools") && !(a.kind == deepSeekTools && strings.EqualFold(m.key, "children")) {
+				return false
+			}
+			next.kind = deepSeekTools
+			if a.kind == deepSeekTools {
+				next.depth = a.depth + 1
+				next.possible = next.depth >= maxDeepSeekNamespaceDepth
+			}
+		}
+		stack = append(stack, next)
+		return true
+	}
+	after := func(m jsonMetaMember, entered bool) {
+		if entered {
+			a := &stack[len(stack)-1]
+			if m.raw[0] == '{' {
+				a.possible = a.possible || a.eligible && a.children
+				a.inItem = false
+				return
+			}
+			// The marker must occur in this array, even for escaped keys or
+			// excessive depth. Ordinary histories need no second scan.
+			possible := a.possible && mayContainDeepSeekTool(openAIWSPayloadStringView(m.raw))
+			stack = stack[:len(stack)-1]
+			if len(stack) == 0 {
+				skip = !possible
+			} else if possible {
+				stack[len(stack)-1].children = true
+			}
+			return
+		}
+		if len(stack) == 0 {
+			if !skip {
+				return
+			}
+			switch {
+			case m.escapedKey:
+				skip = false
+			case !catalogsOnly && strings.EqualFold(m.key, "response"):
+				hasResponse = hasResponse || m.raw[0] == '{'
+			case !catalogsOnly && (strings.EqualFold(m.key, "title") || strings.EqualFold(m.key, "safety_check")):
+				skip = deepseek && m.raw[0] == '{'
+			}
+			return
+		}
+		a := &stack[len(stack)-1]
+		if !a.inItem || a.possible {
+			return
+		}
+		switch {
+		case m.escapedKey:
+			a.possible = true
+		case a.kind == deepSeekMessages && strings.EqualFold(m.key, "role"):
+			a.eligible = a.eligible || bytes.IndexByte(m.raw, '\\') >= 0 || string(m.raw) == `"system"`
+		case a.kind == deepSeekInput && strings.EqualFold(m.key, "type"):
+			a.eligible = a.eligible || bytes.IndexByte(m.raw, '\\') >= 0 ||
+				string(m.raw) == `"additional_tools"` || string(m.raw) == `"tool_search_output"`
+		case a.kind == deepSeekTools && strings.EqualFold(m.key, "type"):
+			a.possible = bytes.IndexByte(m.raw, '\\') >= 0 || apicompat.IsDeepSeekWebTool(parseRawJSONView(m.raw).Str)
+			a.eligible = a.eligible || string(m.raw) == `"namespace"`
+		}
+	}
+	end := scanJSONMetaEnd(body, start, 0, nil, nil, &jsonMetaStream{enter: enter, after: after})
+	if end < 0 || !skip || skipOpenAIWSJSONSpace(body, end) != len(body) {
+		return false, false
+	}
+	return true, hasResponse
+}
+
 // Reuse the top-level traversal so ordinary requests need no envelope search.
 func filterDeepSeekObjectFields(body []byte, account *Account, omitEmptyTools bool) ([]byte, bool) {
 	hasResponse := false
 	deepseek := account != nil && account.Platform == PlatformDeepseek
+	if skip, response := scanDeepSeekObjectFast(body, deepseek, false); skip {
+		return body, response
+	}
 	body = filterDeepSeekCatalogs(body, deepseek, omitEmptyTools)
 	parseRawJSONView(body).ForEach(func(key, value gjson.Result) bool {
 		switch strings.ToLower(key.String()) {
@@ -50,15 +186,17 @@ func filterDeepSeekObjectFields(body []byte, account *Account, omitEmptyTools bo
 }
 
 func filterDeepSeekCatalogs(body []byte, deepseek, omitEmptyTools bool) []byte {
-	if deepseek || !mayContainDeepSeekTool(openAIWSPayloadStringView(body)) {
+	if deepseek {
+		return body
+	}
+	if skip, _ := scanDeepSeekObjectFast(body, false, true); skip || !mayContainDeepSeekTool(openAIWSPayloadStringView(body)) {
 		return body
 	}
 	root := parseRawJSONView(body)
+	body = stripTopLevelDeepSeekTools(body, root, omitEmptyTools)
 	root.ForEach(func(key, value gjson.Result) bool {
 		field := key.String()
 		switch strings.ToLower(field) {
-		case "tools":
-			body, _ = stripDeepSeekTools(body, field, value, omitEmptyTools)
 		case "messages":
 			if value.IsArray() && mayContainDeepSeekTool(value.Raw) {
 				body = stripDeepSeekSystemTools(body, field, value)
@@ -84,7 +222,7 @@ func filterDeepSeekCatalogs(body []byte, deepseek, omitEmptyTools bool) []byte {
 					switch typ.String() {
 					case "additional_tools", "tool_search_output":
 						if toolsKey != "" {
-							body, _ = stripDeepSeekTools(body, field+"."+strconv.FormatInt(i.Int(), 10)+"."+toolsKey, tools, false)
+							body, _ = stripDeepSeekToolsAtDepth(body, field+"."+strconv.FormatInt(i.Int(), 10)+"."+toolsKey, tools, false, 0)
 						}
 					}
 					return true
@@ -93,6 +231,47 @@ func filterDeepSeekCatalogs(body []byte, deepseek, omitEmptyTools bool) []byte {
 		}
 		return true
 	})
+	return body
+}
+
+// Replace each tools array at its original offset before making other
+// edits. A path write to a duplicate would expose tools that image
+// admission never saw. Only a sole declaration may be removed entirely.
+func stripTopLevelDeepSeekTools(body []byte, root gjson.Result, omitEmpty bool) []byte {
+	var edits []jsonSpanEdit
+	var emptyKey string
+	count := 0
+	root.ForEach(func(key, tools gjson.Result) bool {
+		if !strings.EqualFold(key.String(), "tools") {
+			return true
+		}
+		count++
+		if !tools.IsArray() || !mayContainDeepSeekTool(tools.Raw) {
+			return true
+		}
+		kept, changed := filterDeepSeekToolEntries(tools, 0)
+		if !changed {
+			return true
+		}
+		if len(kept) == 0 {
+			emptyKey = key.String()
+		}
+		raw, err := json.Marshal(kept)
+		if err != nil {
+			return true
+		}
+		if edit, ok := newJSONSpanEdit(tools, string(raw)); ok {
+			edits = append(edits, edit)
+		}
+		return true
+	})
+	if omitEmpty && count == 1 && emptyKey != "" {
+		updated, _ := sjson.DeleteBytes(body, emptyKey)
+		return updated
+	}
+	if updated, ok := applyJSONSpanEdits(body, edits); ok {
+		return updated
+	}
 	return body
 }
 
@@ -129,7 +308,7 @@ func stripDeepSeekSystemTools(body []byte, path string, messages gjson.Result) [
 			continue
 		}
 		raw := []byte(msg.Raw)
-		filtered, _ := stripDeepSeekTools(raw, toolsKey, tools, true)
+		filtered, _ := stripDeepSeekToolsAtDepth(raw, toolsKey, tools, true, 0)
 		if bytes.Equal(raw, filtered) {
 			continue
 		}
@@ -158,11 +337,32 @@ func mayContainDeepSeekTool(raw string) bool {
 	return strings.Contains(raw, "deepseek_") || strings.Contains(raw, `\u`)
 }
 
-func stripDeepSeekTools(body []byte, path string, tools gjson.Result, omitEmpty bool) ([]byte, int) {
+func stripDeepSeekToolsAtDepth(body []byte, path string, tools gjson.Result, omitEmpty bool, depth int) ([]byte, int) {
 	if !tools.IsArray() || !mayContainDeepSeekTool(tools.Raw) {
 		return body, int(tools.Get("#").Int())
 	}
-	var kept []json.RawMessage
+	if depth >= maxDeepSeekNamespaceDepth {
+		return stripDeepSeekDecodedTools(body, path, tools, omitEmpty)
+	}
+	kept, changed := filterDeepSeekToolEntries(tools, depth)
+	if !changed {
+		return body, len(kept)
+	}
+	if body == nil {
+		return []byte("[]"), len(kept) // deepSeekToolKinds only needs a change marker.
+	}
+	if len(kept) == 0 && omitEmpty {
+		body, _ = sjson.DeleteBytes(body, path)
+	} else if len(kept) == 0 {
+		body, _ = sjson.SetRawBytes(body, path, []byte("[]"))
+	} else {
+		body, _ = sjson.SetBytes(body, path, kept)
+	}
+	return body, len(kept)
+}
+
+func filterDeepSeekToolEntries(tools gjson.Result, depth int) ([]json.RawMessage, bool) {
+	kept := make([]json.RawMessage, 0)
 	changed := false
 	tools.ForEach(func(_, tool gjson.Result) bool {
 		typ := tool.Get("type").String()
@@ -187,7 +387,7 @@ func stripDeepSeekTools(body []byte, path string, tools gjson.Result, omitEmpty 
 				switch strings.ToLower(key.String()) {
 				case "tools", "children":
 					var remaining int
-					filtered, remaining = stripDeepSeekTools(filtered, key.String(), value, false)
+					filtered, remaining = stripDeepSeekToolsAtDepth(filtered, key.String(), value, false, depth+1)
 					children += remaining
 				}
 				return true
@@ -203,17 +403,181 @@ func stripDeepSeekTools(body []byte, path string, tools gjson.Result, omitEmpty 
 		kept = append(kept, raw)
 		return true
 	})
+	return kept, changed
+}
+
+// Decode the remaining subtree once to bound repeated parsing and copying
+// at extreme namespace depths. Keep numeric literals intact.
+func stripDeepSeekDecodedTools(body []byte, path string, tools gjson.Result, omitEmpty bool) ([]byte, int) {
+	dec := json.NewDecoder(strings.NewReader(tools.Raw))
+	dec.UseNumber()
+	value, err := readDeepSeekValue(dec, 0)
+	arr, ok := value.([]any)
+	if err != nil || !ok {
+		return body, int(tools.Get("#").Int())
+	}
+	kept, changed := stripDeepSeekToolArray(arr)
 	if !changed {
-		return body, len(kept)
+		return body, len(arr)
+	}
+	if body == nil {
+		return []byte("[]"), len(kept)
 	}
 	if len(kept) == 0 && omitEmpty {
 		body, _ = sjson.DeleteBytes(body, path)
-	} else if len(kept) == 0 {
-		body, _ = sjson.SetRawBytes(body, path, []byte("[]"))
-	} else {
-		body, _ = sjson.SetBytes(body, path, kept)
+		return body, 0
 	}
+	var buf bytes.Buffer
+	enc := json.NewEncoder(&buf)
+	enc.SetEscapeHTML(false)
+	if err := writeDeepSeekValue(&buf, enc, kept); err != nil {
+		return body, len(arr)
+	}
+	body, _ = sjson.SetRawBytes(body, path, buf.Bytes())
 	return body, len(kept)
+}
+
+// Keep repeated keys in wire order, including case variants. Maps lose
+// duplicates and cannot reproduce the shallow tool type lookup.
+type deepSeekMember struct {
+	key   string
+	value any
+}
+
+func readDeepSeekValue(dec *json.Decoder, depth int) (any, error) {
+	// Token does not enforce the nesting limit that Decode applies.
+	if depth > 10000 {
+		return nil, errors.New("excessive JSON nesting")
+	}
+	token, err := dec.Token()
+	if err != nil {
+		return nil, err
+	}
+	switch token {
+	case json.Delim('{'):
+		var object []deepSeekMember
+		for dec.More() {
+			name, err := dec.Token()
+			if err != nil {
+				return nil, err
+			}
+			key, ok := name.(string)
+			if !ok {
+				return nil, errors.New("invalid JSON object key")
+			}
+			value, err := readDeepSeekValue(dec, depth+1)
+			if err != nil {
+				return nil, err
+			}
+			object = append(object, deepSeekMember{key, value})
+		}
+		_, err = dec.Token()
+		return object, err
+	case json.Delim('['):
+		var array []any
+		for dec.More() {
+			value, err := readDeepSeekValue(dec, depth+1)
+			if err != nil {
+				return nil, err
+			}
+			array = append(array, value)
+		}
+		_, err = dec.Token()
+		return array, err
+	default:
+		return token, nil
+	}
+}
+
+// Write nested members into one buffer. Calling MarshalJSON recursively
+// would re-encode the entire subtree for every enclosing namespace.
+func writeDeepSeekValue(buf *bytes.Buffer, enc *json.Encoder, value any) error {
+	switch v := value.(type) {
+	case []deepSeekMember:
+		buf.WriteByte('{')
+		for i, member := range v {
+			if i > 0 {
+				buf.WriteByte(',')
+			}
+			if err := writeDeepSeekValue(buf, enc, member.key); err != nil {
+				return err
+			}
+			buf.WriteByte(':')
+			if err := writeDeepSeekValue(buf, enc, member.value); err != nil {
+				return err
+			}
+		}
+		buf.WriteByte('}')
+	case []any:
+		buf.WriteByte('[')
+		for i, item := range v {
+			if i > 0 {
+				buf.WriteByte(',')
+			}
+			if err := writeDeepSeekValue(buf, enc, item); err != nil {
+				return err
+			}
+		}
+		buf.WriteByte(']')
+	default:
+		if err := enc.Encode(v); err != nil {
+			return err
+		}
+		buf.Truncate(buf.Len() - 1) // Encoder appends a newline.
+	}
+	return nil
+}
+
+func deepSeekOrderedToolType(tool []deepSeekMember) string {
+	var folded string
+	exact := false
+	for _, member := range tool {
+		if strings.EqualFold(member.key, "type") {
+			folded, _ = member.value.(string)
+			if member.key == "type" && !exact {
+				exact = true
+				if folded != "" {
+					return folded
+				}
+			}
+		}
+	}
+	return folded
+}
+
+func stripDeepSeekToolArray(arr []any) ([]any, bool) {
+	kept := arr[:0]
+	changed := false
+	for _, item := range arr {
+		tool, _ := item.([]deepSeekMember)
+		typ := deepSeekOrderedToolType(tool)
+		if apicompat.IsDeepSeekWebTool(typ) {
+			changed = true
+			continue
+		}
+		if typ == "namespace" {
+			children, edited := 0, false
+			for i, member := range tool {
+				if !strings.EqualFold(member.key, "tools") && !strings.EqualFold(member.key, "children") {
+					continue
+				}
+				if nested, ok := member.value.([]any); ok {
+					filtered, removed := stripDeepSeekToolArray(nested)
+					children += len(filtered)
+					if removed {
+						tool[i].value = filtered
+						edited = true
+					}
+				}
+			}
+			changed = changed || edited
+			if edited && children == 0 {
+				continue
+			}
+		}
+		kept = append(kept, item)
+	}
+	return kept, changed
 }
 
 func filterDeepSeekFrameEnvelope(body []byte, account *Account, field string) []byte {
@@ -241,6 +605,11 @@ func mayHaveDeepSeekEnvelope(body []byte, field string) bool {
 }
 
 func filterDeepSeekEnvelope(body []byte, account *Account, field string, omitEmptyTools bool) []byte {
+	if innerRaw := jsonMetaField(body, field); len(innerRaw) > 0 && innerRaw[0] == '{' {
+		if skip, _ := scanDeepSeekObjectFast(innerRaw, account != nil && account.Platform == PlatformDeepseek, false); skip {
+			return body
+		}
+	}
 	if !mayHaveDeepSeekEnvelope(body, field) {
 		return body
 	}
@@ -266,14 +635,16 @@ var (
 )
 
 func hasDeepSeekCatalog(body []byte) bool {
+	if skip, hasResponse := scanDeepSeekObjectFast(body, false, false); skip && !hasResponse {
+		return false
+	}
 	if !mayContainDeepSeekTool(openAIWSPayloadStringView(body)) {
 		return false
 	}
 	if !bytes.Equal(body, filterDeepSeekCatalogs(body, false, false)) {
 		return true
 	}
-	if inner := gjson.GetBytes(body, "response"); inner.IsObject() {
-		raw := []byte(inner.Raw)
+	if raw := jsonMetaField(body, "response"); len(raw) > 0 && raw[0] == '{' {
 		return !bytes.Equal(raw, filterDeepSeekCatalogs(raw, false, false))
 	}
 	return false
@@ -325,7 +696,7 @@ func deepSeekToolKinds(tools gjson.Result) deepSeekCatalogKinds {
 	if !mayContainDeepSeekTool(tools.Raw) {
 		return deepSeekCatalogKinds{other: total > 0}
 	}
-	filtered, remaining := stripDeepSeekTools(nil, "tools", tools, false)
+	filtered, remaining := stripDeepSeekToolsAtDepth(nil, "tools", tools, false, 0)
 	return deepSeekCatalogKinds{provider: filtered != nil, other: remaining > 0}
 }
 

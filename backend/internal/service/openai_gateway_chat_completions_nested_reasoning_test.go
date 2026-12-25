@@ -66,7 +66,7 @@ func TestForwardAsChatCompletions_OAuthForwardsNestedReasoningEffort(t *testing.
 					}}
 					svc := &OpenAIGatewayService{cfg: &config.Config{}, httpUpstream: upstream}
 					account := &Account{
-						ID: 7, Name: "openai-oauth", Platform: PlatformOpenAI, Type: AccountTypeOAuth, Concurrency: 1,
+						ID: 7, Name: "openai-oauth", Platform: PlatformOpenAI, Type: AccountTypeOAuth, Status: StatusActive, Schedulable: true, Concurrency: 1,
 						Credentials: map[string]any{"access_token": "oauth-token", "chatgpt_account_id": "chatgpt-acc"},
 					}
 
