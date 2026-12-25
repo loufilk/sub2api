@@ -541,7 +541,9 @@ func ProvideConcurrencyService(cache ConcurrencyCache, accountRepo AccountReposi
 	poolReader, _ := accountRepo.(UpstreamPoolAccountReader)
 	svc.SetUpstreamPoolAccountReader(poolReader)
 	svc.performancePauses, _ = accountRepo.(PerformancePauseReader)
+	svc.slotPolicies, _ = accountRepo.(accountSlotPolicyReader)
 	if snapshot != nil && snapshot.localSnapshotReader != nil {
+		svc.slotPolicies = nil
 		svc.performancePauses = localPerformancePauseReader{reader: snapshot.localSnapshotReader}
 		svc.SetUpstreamPoolAccountReader(localPoolReader{reader: snapshot.localSnapshotReader})
 	}

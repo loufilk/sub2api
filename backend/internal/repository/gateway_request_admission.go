@@ -2,6 +2,7 @@ package repository
 
 import (
 	"context"
+	"time"
 
 	entsql "entgo.io/ent/dialect/sql"
 	dbent "github.com/Wei-Shaw/sub2api/ent"
@@ -12,6 +13,47 @@ import (
 
 var _ service.GatewayRequestAccountReader = (*accountRepository)(nil)
 var _ service.SchedulingAccountWithParentReader = (*accountRepository)(nil)
+
+// Combine the two pause sources and current limits in a single statement.
+// Pool membership changes lock the row FOR UPDATE. KEY SHARE at confirmation
+// serializes with them without blocking routine last-used and quota writes.
+func (r *accountRepository) ReadAccountSlotPolicy(ctx context.Context, id int64, confirm bool) (service.AccountSlotPolicy, error) {
+	ctx, cancel := context.WithTimeout(ctx, 2*time.Second)
+	defer cancel()
+	var p service.AccountSlotPolicy
+	started := time.Now()
+	release, err := r.acquireRouteRead(ctx)
+	done := service.ObserveRouteRead(started, err)
+	if err != nil {
+		return p, err
+	}
+	defer release()
+	defer done()
+	query := `SELECT a.concurrency,
+		COALESCE(a.extra->>'upstream_pool_id','0')::bigint,
+		COALESCE(a.extra->>'upstream_pool_concurrency','0')::bigint,
+		EXISTS (SELECT 1 FROM account_performance_monitors WHERE account_id=a.id AND paused)
+		OR EXISTS (SELECT 1 FROM ai_ops_controls WHERE account_id=a.id AND ai_paused)
+		FROM accounts a WHERE a.id=$1 AND a.deleted_at IS NULL`
+	if confirm {
+		query += " FOR KEY SHARE OF a"
+	}
+	rows, err := r.sql.QueryContext(ctx, query, id)
+	if err != nil {
+		return p, err
+	}
+	defer rows.Close()
+	if !rows.Next() {
+		if err = rows.Err(); err != nil {
+			return p, err
+		}
+		return p, service.ErrAccountNotFound
+	}
+	if err = rows.Scan(&p.Concurrency, &p.PoolID, &p.PoolLimit, &p.Paused); err != nil {
+		return p, err
+	}
+	return p, rows.Close()
+}
 
 func (r *accountRepository) GatewayRequestAccount(ctx context.Context, accountID, groupID int64) (*service.Account, *service.Group, error) {
 	if groupID <= 0 {

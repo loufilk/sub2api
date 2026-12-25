@@ -18,6 +18,48 @@ type upstreamPoolCache interface {
 	GetSharedPoolLoad(context.Context, int64, int64) (int, int, error)
 }
 
+// AccountSlotPolicy is the complete SQL input to a tentative Redis grant.
+// Scheduling and authorization are still rechecked before a physical send.
+type AccountSlotPolicy struct {
+	Concurrency int
+	PoolID      int64
+	PoolLimit   int
+	Paused      bool
+}
+
+type accountSlotPolicyReader interface {
+	ReadAccountSlotPolicy(ctx context.Context, id int64, confirm bool) (AccountSlotPolicy, error)
+}
+
+func (s *ConcurrencyService) acquireCheckedAccountSlot(ctx context.Context, id int64, limit int) (*AcquireResult, error) {
+	policy, err := s.slotPolicies.ReadAccountSlotPolicy(ctx, id, false)
+	if err != nil {
+		return nil, err
+	}
+	if policy.Paused {
+		return &AcquireResult{}, nil
+	}
+	result, err := s.acquireWithSlotPolicy(ctx, policy, id, limit)
+	if err != nil || !result.Acquired {
+		return result, err
+	}
+	// Pool edits lock FOR UPDATE before checking live Redis leases. By the
+	// time we confirm, an editor either sees our grant or has already committed.
+	// Never hold an accounts transaction across Redis I/O.
+	current, err := s.slotPolicies.ReadAccountSlotPolicy(ctx, id, true)
+	if err == nil && current == policy && ctx.Err() == nil {
+		return result, nil
+	}
+	result.ReleaseFunc()
+	if err != nil {
+		return nil, err
+	}
+	if err = ctx.Err(); err != nil {
+		return nil, err
+	}
+	return &AcquireResult{}, nil
+}
+
 // SetUpstreamPoolAccountReader must be called during service construction.
 func (s *ConcurrencyService) SetUpstreamPoolAccountReader(r UpstreamPoolAccountReader) {
 	s.upstreamPoolAccounts = r
@@ -46,11 +88,18 @@ func (s *ConcurrencyService) acquireAccountWithPool(ctx context.Context, a *Acco
 	if a == nil {
 		return nil, fmt.Errorf("account %d not found", accountID)
 	}
-	if a.Concurrency > 0 && (maxConcurrency <= 0 || maxConcurrency > a.Concurrency) {
-		maxConcurrency = a.Concurrency
+	return s.acquireWithSlotPolicy(ctx, AccountSlotPolicy{
+		Concurrency: a.Concurrency,
+		PoolID:      int64(a.getExtraInt("upstream_pool_id")),
+		PoolLimit:   a.getExtraInt("upstream_pool_concurrency"),
+	}, accountID, maxConcurrency)
+}
+
+func (s *ConcurrencyService) acquireWithSlotPolicy(ctx context.Context, policy AccountSlotPolicy, accountID int64, maxConcurrency int) (*AcquireResult, error) {
+	if policy.Concurrency > 0 && (maxConcurrency <= 0 || maxConcurrency > policy.Concurrency) {
+		maxConcurrency = policy.Concurrency
 	}
-	poolID := int64(a.getExtraInt("upstream_pool_id"))
-	poolMax := a.getExtraInt("upstream_pool_concurrency")
+	poolID, poolMax := policy.PoolID, policy.PoolLimit
 	if poolID == 0 && poolMax == 0 {
 		return s.acquireIndependentAccountSlot(ctx, accountID, maxConcurrency)
 	}

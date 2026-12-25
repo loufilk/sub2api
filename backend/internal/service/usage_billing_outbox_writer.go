@@ -19,6 +19,7 @@ const (
 // The reply channel is also the memory barrier for the per-ticket results.
 type outboxWrite struct {
 	insert  *outboxTicket
+	intent  *intentWrite
 	id      int64
 	state   int
 	due     int64
@@ -45,6 +46,10 @@ func (o *usageOutbox) startWriter() {
 // No unbounded in-memory queue. Before handoff the caller can time out; after
 // handoff it waits for the transaction outcome even if the HTTP client left.
 func (o *usageOutbox) write(x *outboxWrite) error {
+	return o.writeContext(context.Background(), x)
+}
+
+func (o *usageOutbox) writeContext(ctx context.Context, x *outboxWrite) error {
 	w := &o.writer
 	w.mu.RLock()
 	if w.closed {
@@ -57,6 +62,10 @@ func (o *usageOutbox) write(x *outboxWrite) error {
 	case w.in <- x:
 		w.mu.RUnlock()
 		timer.Stop()
+	case <-ctx.Done():
+		w.mu.RUnlock()
+		timer.Stop()
+		return ctx.Err()
 	case <-timer.C:
 		w.mu.RUnlock()
 		return context.DeadlineExceeded
@@ -71,7 +80,12 @@ func (o *usageOutbox) writeLoop() {
 	for first := range w.in {
 		batch := make([]*outboxWrite, 1, outboxBatchLimit)
 		batch[0] = first
-		timer := time.NewTimer(outboxBatchWait)
+		wait := outboxBatchWait
+		if first.intent != nil {
+			// A pre-send intent is on the foreground path.
+			wait = time.Millisecond
+		}
+		timer := time.NewTimer(wait)
 	collect:
 		for len(batch) < outboxBatchLimit {
 			select {
@@ -107,6 +121,9 @@ func (o *usageOutbox) close() error {
 	w.mu.Unlock()
 	<-w.stopped
 	if o.pg != nil {
+		if o.reserve != nil {
+			return errors.Join(o.reserve.close(), o.pg.Close())
+		}
 		return o.pg.Close()
 	}
 	return o.db.Close()
@@ -153,6 +170,18 @@ func (o *usageOutbox) commitSQLite(ctx context.Context, batch []*outboxWrite) er
 	for i := 0; i < len(batch); {
 		x := batch[i]
 		switch {
+		case x.intent != nil:
+			res, err := tx.ExecContext(ctx, x.intent.query, x.intent.args...)
+			if err != nil {
+				return err
+			}
+			if x.intent.open {
+				x.id, err = res.LastInsertId()
+				if err != nil {
+					return err
+				}
+			}
+			i++
 		case x.insert != nil:
 			if insert == nil {
 				insert, err = tx.PrepareContext(ctx, `INSERT INTO usage_outbox

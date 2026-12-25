@@ -1299,7 +1299,7 @@ func circuitStateString(state billingCircuitBreakerState) string {
 //  1. 先读 Redis cache；若命中且 SchemaVersion==1，直接用 entry 中的 limits 和 window_start 做校验，
 //     免除 DB 查询。
 //  2. cache MISS 或旧版 entry（SchemaVersion==0）→ 查 DB 回填完整 entry（含 limits/window_start）。
-//  3. Redis 故障（err != nil）→ fail-open，查 DB 做一次性检查，不回填。
+//  3. Redis 故障时只查 DB。无法确认配额时返回暂时不可用。
 func (s *BillingCacheService) checkUserPlatformQuotaEligibility(
 	ctx context.Context,
 	userID int64,
@@ -1400,39 +1400,37 @@ func (s *BillingCacheService) checkUserPlatformQuotaEligibility(
 		return nil
 	}
 
-	// --- cache MISS、旧版 entry 或 Redis 故障 → 查 DB（singleflight 合并并发回源）---
-	// 使用 DoChan 而非 Do：avoid sharing the first caller's ctx among all dedupe followers.
-	// 若第一个 caller 的 ctx 被取消（客户端断连），后续 caller 不受影响，仍由各自 ctx 控制超时。
+	// A burst of misses must share both the read and the cache fill. Keep
+	// callers that saw Redis errors on a DB-only path, with no cache mutation.
 	sfKey := strconv.FormatInt(userID, 10) + ":" + platform
+	fill := s.cache != nil && cacheErr == nil
+	if !fill {
+		sfKey = "db-only:" + sfKey
+	}
 	ch := s.quotaLoadSF.DoChan(sfKey, func() (any, error) {
-		// 子查询用 detached context + 短超时，独立于任何 caller 的请求 ctx，
-		// 防止"第一个 caller ctx 取消"使所有 follower 一起 fail。
-		bgCtx, bgCancel := context.WithTimeout(context.Background(), 3*time.Second)
-		defer bgCancel()
-		return s.userPlatformQuotaRepo.GetByUserPlatform(bgCtx, userID, platform)
+		bgCtx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+		defer cancel()
+		rec, err := s.userPlatformQuotaRepo.GetByUserPlatform(bgCtx, userID, platform)
+		if err != nil {
+			logger.LegacyPrintf("service.billing_cache", "Warning: platform quota lookup failed user=%d platform=%s: %v", userID, platform, err)
+			return nil, ErrBillingServiceUnavailable.WithCause(err)
+		}
+		return nil, s.checkLoadedPlatformQuota(userID, platform, rec, fill)
 	})
-	var (
-		v     any
-		dbErr error
-	)
 	select {
 	case res := <-ch:
-		v, dbErr = res.Val, res.Err
+		return res.Err
 	case <-ctx.Done():
-		// 当前 caller 的 ctx 被取消：fail-open，不阻断 (此请求已无意义)。
-		logger.LegacyPrintf("service.billing_cache", "Warning: user platform quota check ctx cancelled user=%d platform=%s: %v (fail-open)", userID, platform, ctx.Err())
-		return nil
+		return ctx.Err()
 	}
-	if dbErr != nil {
-		logger.LegacyPrintf("service.billing_cache", "Warning: load user platform quota failed user=%d platform=%s: %v (fail-open)", userID, platform, dbErr)
-		return nil
-	}
-	rec, _ := v.(*UserPlatformQuotaRecord)
+}
+
+func (s *BillingCacheService) checkLoadedPlatformQuota(userID int64, platform string, rec *UserPlatformQuotaRecord, fill bool) error {
 	if rec == nil {
 		// 仅在 cache 可用且本次 GET 未出错时回填 sentinel:Redis GET 故障(cacheErr!=nil)
 		// 时不回填,与下方 line ~1201 "Redis 故障时 fail-open:不回填" 保持一致,
 		// 避免在 Redis 异常期做一次注定失败的 SET。
-		if s.cache != nil && cacheErr == nil {
+		if fill {
 			now := time.Now()
 			startOfDay := timezone.StartOfDay(now)
 			startOfWeek := timezone.StartOfWeek(now)
@@ -1473,34 +1471,20 @@ func (s *BillingCacheService) checkUserPlatformQuotaEligibility(
 		monthlyUsage = 0
 	}
 
-	// Redis 故障时 fail-open：不回填，直接用 DB 数据做一次性检查
-	if cacheErr != nil {
-		if rec.DailyLimitUSD != nil && dailyUsage >= *rec.DailyLimitUSD {
-			return withWindowResetsMetadata(ErrUserPlatformDailyQuotaExhausted, nextDailyReset(now))
-		}
-		if rec.WeeklyLimitUSD != nil && weeklyUsage >= *rec.WeeklyLimitUSD {
-			return withWindowResetsMetadata(ErrUserPlatformWeeklyQuotaExhausted, nextWeeklyReset(now))
-		}
-		if rec.MonthlyLimitUSD != nil && monthlyUsage >= *rec.MonthlyLimitUSD {
-			return withWindowResetsMetadata(ErrUserPlatformMonthlyQuotaExhausted, nextMonthlyResetFrom(rec.MonthlyWindowStart, now))
-		}
-		return nil
-	}
-
 	// cache MISS 或旧版 entry → 回填完整 entry（含 limits 和 window_start）
-	newEntry := &UserPlatformQuotaCacheEntry{
-		DailyUsageUSD:      dailyUsage,
-		WeeklyUsageUSD:     weeklyUsage,
-		MonthlyUsageUSD:    monthlyUsage,
-		SchemaVersion:      UserPlatformQuotaCacheSchemaV1,
-		DailyLimitUSD:      rec.DailyLimitUSD,
-		WeeklyLimitUSD:     rec.WeeklyLimitUSD,
-		MonthlyLimitUSD:    rec.MonthlyLimitUSD,
-		DailyWindowStart:   rec.DailyWindowStart,
-		WeeklyWindowStart:  rec.WeeklyWindowStart,
-		MonthlyWindowStart: rec.MonthlyWindowStart,
-	}
-	if s.cache != nil {
+	if fill {
+		newEntry := &UserPlatformQuotaCacheEntry{
+			DailyUsageUSD:      dailyUsage,
+			WeeklyUsageUSD:     weeklyUsage,
+			MonthlyUsageUSD:    monthlyUsage,
+			SchemaVersion:      UserPlatformQuotaCacheSchemaV1,
+			DailyLimitUSD:      rec.DailyLimitUSD,
+			WeeklyLimitUSD:     rec.WeeklyLimitUSD,
+			MonthlyLimitUSD:    rec.MonthlyLimitUSD,
+			DailyWindowStart:   rec.DailyWindowStart,
+			WeeklyWindowStart:  rec.WeeklyWindowStart,
+			MonthlyWindowStart: rec.MonthlyWindowStart,
+		}
 		ttl := time.Duration(s.cfg.Billing.UserPlatformQuotaCacheTTLSeconds) * time.Second
 		// 与 HIT 过期回填路径（上文 SetCache 调用）保持一致：用 context.Background()+50ms,
 		// 避免请求 ctx 提前取消（客户端断连/上游超时）导致 cache 回填失败,

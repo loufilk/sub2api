@@ -1583,8 +1583,15 @@ func (h *OpenAIGatewayHandler) Responses(c *gin.Context) {
 				defer workingLease.ReleaseAll()
 				forwardCtx = openaivideo.WithWorkingLease(forwardCtx, workingLease)
 			}
-			return h.gatewayService.Forward(rpmAdmission.forwardContext(forwardCtx, account), c, account, attemptBody)
+			return h.gatewayService.ForwardWithWalletIntent(forwardCtx, apiKey, subscription, account, forwardModel, pricingAt, func() (*service.OpenAIForwardResult, error) {
+				return h.gatewayService.Forward(rpmAdmission.forwardContext(forwardCtx, account), c, account, attemptBody)
+			})
 		}()
+		if errors.Is(err, service.ErrWalletIntakeUnavailable) {
+			c.Header("Retry-After", "3")
+			h.handleStreamingAwareError(c, http.StatusServiceUnavailable, "billing_unavailable", "Billing storage unavailable. Retry later.", streamStarted)
+			return
+		}
 		if videoSlotErr != nil {
 			h.handleStreamingAwareError(c, http.StatusServiceUnavailable, "server_error", videoSlotErr.Error(), streamStarted)
 			return
@@ -2390,8 +2397,15 @@ func (h *OpenAIGatewayHandler) Messages(c *gin.Context) {
 			if isPoolAttemptMsg {
 				forwardCtx = attemptPolicyMsg.AttemptCtx
 			}
-			return h.gatewayService.ForwardAsAnthropic(rpmAdmission.forwardContext(forwardCtx, account), c, account, forwardBody, promptCacheKey, defaultMappedModel)
+			return h.gatewayService.ForwardWithWalletIntent(forwardCtx, apiKey, subscription, account, routingModel, pricingAt, func() (*service.OpenAIForwardResult, error) {
+				return h.gatewayService.ForwardAsAnthropic(rpmAdmission.forwardContext(forwardCtx, account), c, account, forwardBody, promptCacheKey, defaultMappedModel)
+			})
 		}()
+		if errors.Is(err, service.ErrWalletIntakeUnavailable) {
+			c.Header("Retry-After", "3")
+			h.handleStreamingAwareError(c, http.StatusServiceUnavailable, "billing_unavailable", "Billing storage unavailable. Retry later.", streamStarted)
+			return
+		}
 		if service.IsUpstreamModerationDenied(err) {
 			return
 		}

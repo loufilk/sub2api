@@ -22,6 +22,10 @@ import (
 // back to the independent SQLite file. Entries contain no request bodies,
 // authentication material or relation objects.
 type usageOutbox struct {
+	// Kept on the primary so its lifetime follows the recovery worker.
+	reserve                                       *usageOutbox
+	intakePausedUntil                             atomic.Int64
+	intentFailures                                atomic.Uint64
 	pg                                            WalletJournal
 	fallbacks                                     atomic.Uint64
 	writer                                        outboxWriter
@@ -74,7 +78,7 @@ func (o *usageOutbox) stats() UsageOutboxStats {
 
 // Use a persistent local volume per deployment. Two processes may share it
 // during graceful replacement. Different database targets use distinct files.
-func openUsageOutbox(dir string, target config.DatabaseConfig) (*usageOutbox, error) {
+func usageOutboxDir(dir string) string {
 	if dir == "" {
 		dir = strings.TrimSpace(os.Getenv("DATA_DIR"))
 		if dir == "" {
@@ -85,7 +89,11 @@ func openUsageOutbox(dir string, target config.DatabaseConfig) (*usageOutbox, er
 		}
 		dir = filepath.Join(dir, "billing-outbox")
 	}
-	dir, err := filepath.Abs(dir)
+	return dir
+}
+
+func openUsageOutbox(dir string, target config.DatabaseConfig) (*usageOutbox, error) {
+	dir, err := filepath.Abs(usageOutboxDir(dir))
 	if err != nil {
 		return nil, err
 	}
@@ -289,6 +297,7 @@ func (r *upstreamUsageBillingLanes) ApplyUsage(ctx context.Context, cmd *UsageBi
 	if pg := r.primary; pg != nil {
 		id, err := pg.stage(ctx, cmd, u)
 		if err == nil {
+			ackWalletIntent(ctx, cmd)
 			return settleJournalTicket(ctx, pg.pg, pg, id, cmd, u)
 		}
 		if isTicketConflict(err) {
@@ -300,6 +309,7 @@ func (r *upstreamUsageBillingLanes) ApplyUsage(ctx context.Context, cmd *UsageBi
 	if local := r.outbox; local != nil {
 		id, err := local.stage(ctx, cmd, u)
 		if err == nil {
+			ackWalletIntent(ctx, cmd)
 			if r.primary != nil {
 				r.primary.fallbacks.Add(1)
 			}
@@ -311,9 +321,35 @@ func (r *upstreamUsageBillingLanes) ApplyUsage(ctx context.Context, cmd *UsageBi
 		local.storageError(err)
 		storageErr = errors.Join(storageErr, err)
 	}
+	// Preserve the priced command on a separate writer before attempting
+	// the last direct transaction. A timeout may still have committed either
+	// prior ticket. All replays use the original key and fingerprint.
+	if r.primary != nil && r.primary.reserve != nil {
+		reserve := r.primary.reserve
+		reserve.pauseIntake()
+		id, err := reserve.stage(ctx, cmd, u)
+		if err == nil {
+			ackWalletIntent(ctx, cmd)
+			reserve.fallbacks.Add(1)
+			return settleJournalTicket(ctx, r.UsageSettlementRepository, reserve, id, cmd, u)
+		}
+		if isTicketConflict(err) {
+			return nil, AtBillingStage(BillingStageOutbox, err)
+		}
+		reserve.storageError(err)
+		storageErr = errors.Join(storageErr, err)
+	}
 	// Even if all journals failed, try the original atomic transaction.
 	// A double failure remains visible; never manufacture a successful receipt.
 	rec, err := r.UsageSettlementRepository.ApplyUsage(ctx, cmd, u)
+	if BillingReceiptConfirmed(err) || (err == nil && rec != nil && rec.Settled) {
+		ackWalletIntent(ctx, cmd)
+	} else {
+		recordUnownedBill(ctx, cmd, u)
+		if err == nil {
+			err = ErrUsageBillingOutcomeUnknown
+		}
+	}
 	if err != nil {
 		return nil, errors.Join(err, AtBillingStage(BillingStageOutbox, storageErr))
 	}
@@ -451,6 +487,9 @@ func (o *usageOutbox) recoverBatch(ctx context.Context, repo UsageSettlementRepo
 
 func (p *UsageRecordWorkerPool) startUsageOutbox(ctx context.Context, r *upstreamUsageBillingLanes, cache *BillingCacheService, auth APIKeyAuthCacheInvalidator) {
 	p.primary, p.outbox = r.primary, r.outbox
+	if r.primary != nil && r.primary.reserve != nil {
+		p.startJournalRecovery(ctx, r.primary.reserve, r.UsageSettlementRepository, cache, auth)
+	}
 	p.startJournalRecovery(ctx, r.primary, r.UsageSettlementRepository, cache, auth)
 	p.startJournalRecovery(ctx, r.outbox, r.UsageSettlementRepository, cache, auth)
 }
@@ -470,6 +509,9 @@ func (p *UsageRecordWorkerPool) startJournalRecovery(ctx context.Context, o *usa
 			if o.pg != nil {
 				o.recoverPostgres(cycle, cache, auth)
 			} else {
+				if p.primary != nil && o == p.primary.reserve {
+					o.requeueWalletIntents(cycle)
+				}
 				o.recoverBatch(cycle, repo, cache, auth)
 			}
 			// Reconcile local counters after a handover between processes.
@@ -517,6 +559,13 @@ func ProvideConfiguredUsageBillingRepository(lanes *UsageBillingLaneCombiner, cf
 			return nil, fmt.Errorf("open billing fallback outbox: %w", err)
 		}
 		r.outbox = local
+		reserve, err := openWalletReserve(cfg.Billing.UsageOutboxDirectory, cfg.Database)
+		if err != nil {
+			_ = local.close()
+			_ = primary.close()
+			return nil, fmt.Errorf("open wallet intake reserve: %w", err)
+		}
+		primary.reserve = reserve
 		currentUsageOutbox.Store(local)
 	}
 	currentWalletJournal.Store(primary)

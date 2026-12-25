@@ -265,6 +265,7 @@ type OpenAIUsage struct {
 
 // OpenAIForwardResult represents the result of forwarding
 type OpenAIForwardResult struct {
+	walletIntent   *walletIntent
 	FundingLeaseID string `json:"-"`
 	// Populated only by server-side asynchronous task settlement.
 	AgentPricing         *AgentBillingSnapshot `json:"-"`
@@ -591,6 +592,7 @@ type OpenAIGatewayService struct {
 	proxyRepo              ProxyRepository
 	usageLogRepo           UsageLogRepository
 	usageBillingRepo       UsageBillingRepository
+	relayHealth            relayHealth
 	userRepo               UserRepository
 	userSubRepo            UserSubscriptionRepository
 	cache                  GatewayCache

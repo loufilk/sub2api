@@ -44,23 +44,26 @@ type Binding struct {
 	Endpoint string `json:"endpoint"`
 }
 type Manager struct {
-	geo       CountryResolver
-	runtime   Runtime
-	redis     *redis.Client
-	store     Store
-	boot      string
-	http      *http.Client
-	transport *http.Transport
-	logger    *slog.Logger
-	mu        sync.Mutex
-	config    Config
-	expires   time.Time
-	loadErr   error
-	stop      context.CancelFunc
-	done      chan struct{}
-	ready     func(context.Context) error
-	healthMu  sync.Mutex
-	health    map[string]healthResult
+	geo        CountryResolver
+	runtime    Runtime
+	redis      *redis.Client
+	store      Store
+	boot       string
+	http       *http.Client
+	transport  *http.Transport
+	logger     *slog.Logger
+	mu         sync.Mutex
+	config     Config
+	expires    time.Time
+	loadErr    error
+	refreshing chan struct{}
+	generation uint64
+	localUntil time.Time
+	stop       context.CancelFunc
+	done       chan struct{}
+	ready      func(context.Context) error
+	healthMu   sync.Mutex
+	health     map[string]healthResult
 }
 type healthResult struct {
 	Until   time.Time
@@ -89,21 +92,66 @@ func New(r Runtime, cache *redis.Client, store Store) (*Manager, error) {
 	return m, nil
 }
 func (m *Manager) Config(ctx context.Context) (Config, error) {
-	m.mu.Lock()
-	defer m.mu.Unlock()
-	if time.Now().Before(m.expires) {
-		return m.config, m.loadErr
+	for {
+		m.mu.Lock()
+		now := time.Now()
+		c, err := m.config, m.loadErr
+		if now.Before(m.expires) {
+			m.mu.Unlock()
+			return c, err
+		}
+		// A verified, unbound standalone process has no configured remote
+		// destination. Refresh off the request path within a bounded window.
+		local := now.Before(m.localUntil)
+		wait := m.refreshing
+		if wait == nil {
+			wait = make(chan struct{})
+			m.refreshing = wait
+			go m.refreshConfig(context.WithoutCancel(ctx), m.generation, wait)
+		}
+		m.mu.Unlock()
+		if local {
+			return c, nil
+		}
+		select {
+		case <-wait:
+		case <-ctx.Done():
+			return Config{}, ctx.Err()
+		}
 	}
-	ctx, cancel := context.WithTimeout(ctx, 2*time.Second)
+}
+
+func (m *Manager) refreshConfig(parent context.Context, generation uint64, wait chan struct{}) {
+	ctx, cancel := context.WithTimeout(parent, 2*time.Second)
 	defer cancel()
 	c, err := m.store.Load(ctx)
-	if err == nil {
+	loaded := err == nil
+	if loaded {
 		err = Validate(c)
 	}
-	m.config = c
-	m.loadErr = err
-	m.expires = time.Now().Add(5 * time.Second)
-	return c, err
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	defer close(wait)
+	if generation != m.generation {
+		return
+	}
+	m.refreshing = nil
+	now := time.Now()
+	if err != nil {
+		m.expires = now.Add(200 * time.Millisecond)
+		if !loaded && now.Before(m.localUntil) && m.expires.Before(m.localUntil) {
+			return
+		}
+		m.localUntil = time.Time{}
+		m.config, m.loadErr = Config{}, err
+		return
+	}
+	m.config, m.loadErr = c, nil
+	m.expires = now.Add(5 * time.Second)
+	m.localUntil = time.Time{}
+	if m.runtime.Secret == "" && !c.Enabled && !c.Established && len(c.Pods) == 0 && len(c.Regions) == 0 {
+		m.localUntil = now.Add(30 * time.Second)
+	}
 }
 func (m *Manager) Save(ctx context.Context, c Config) error {
 	if err := Validate(c); err != nil {
@@ -121,6 +169,9 @@ func (m *Manager) Save(ctx context.Context, c Config) error {
 		return err
 	}
 	m.mu.Lock()
+	m.generation++
+	m.refreshing = nil
+	m.localUntil = time.Time{}
 	m.expires = time.Time{}
 	m.mu.Unlock()
 	return nil

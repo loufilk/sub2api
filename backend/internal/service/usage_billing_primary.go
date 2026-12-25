@@ -115,7 +115,11 @@ func (o *usageOutbox) recoverPostgres(ctx context.Context, cache *BillingCacheSe
 	changes := make([]*outboxWrite, len(tickets))
 	var next atomic.Int64
 	var workers sync.WaitGroup
-	for range min(8, len(tickets)) {
+	parallelism := 8
+	if limited, ok := o.pg.(interface{ RecoveryParallelism() int }); ok {
+		parallelism = max(1, min(parallelism, limited.RecoveryParallelism()))
+	}
+	for range min(parallelism, len(tickets)) {
 		workers.Go(func() {
 			for ctx.Err() == nil {
 				i := int(next.Add(1)) - 1

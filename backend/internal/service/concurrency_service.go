@@ -233,6 +233,7 @@ type ConcurrencyService struct {
 	cache                ConcurrencyCache
 	upstreamPoolAccounts UpstreamPoolAccountReader
 	performancePauses    PerformancePauseReader
+	slotPolicies         accountSlotPolicyReader
 
 	accountLoadCacheTTL atomic.Int64
 	accountLoadCacheMu  sync.RWMutex
@@ -395,6 +396,9 @@ func keepDrainingSlot(ctx context.Context, refresh func(context.Context) (bool, 
 // If the account is at max concurrency, it waits until a slot is available or timeout.
 // Returns a release function that MUST be called when the request completes.
 func (s *ConcurrencyService) AcquireAccountSlot(ctx context.Context, accountID int64, maxConcurrency int) (*AcquireResult, error) {
+	if s.slotPolicies != nil {
+		return s.acquireCheckedAccountSlot(ctx, accountID, maxConcurrency)
+	}
 	// Recheck the independent live authority even for stale/sticky candidates.
 	if s.performancePauses != nil {
 		paused, err := s.performancePauses.PerformancePaused(ctx, []int64{accountID})

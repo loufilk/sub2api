@@ -55,6 +55,13 @@ func (j *postgresWalletJournal) Close() error {
 	}
 	return nil
 }
+
+// Replay shares SQL admission with foreground wallet charges. Leave room for
+// new receipts during a backlog, including on a small dedicated journal pool.
+func (j *postgresWalletJournal) RecoveryParallelism() int {
+	return max(1, billingSQLLimit(j.db.Stats().MaxOpenConnections)/2)
+}
+
 func (j *postgresWalletJournal) ApplyUsage(ctx context.Context, c *service.UsageBillingCommand, u *service.UsageLog) (*service.UsageBillingRecovery, error) {
 	if c == nil || !canQueueBalance(c, u) || !j.settlement.balanceMergeEnabled(c.UserID) {
 		return j.settlement.ApplyUsage(ctx, c, u)

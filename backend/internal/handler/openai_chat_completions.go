@@ -401,8 +401,15 @@ func (h *OpenAIGatewayHandler) ChatCompletions(c *gin.Context) {
 				forwardCtx = attemptPolicy.AttemptCtx
 			}
 			forwardCtx = service.WithUpstreamEffectiveEffort(forwardCtx, poolPolicyBody)
-			return h.gatewayService.ForwardAsChatCompletions(rpmAdmission.forwardContext(forwardCtx, account), c, account, forwardBody, promptCacheKey, "")
+			return h.gatewayService.ForwardWithWalletIntent(forwardCtx, apiKey, subscription, account, forwardModel, pricingAt, func() (*service.OpenAIForwardResult, error) {
+				return h.gatewayService.ForwardAsChatCompletions(rpmAdmission.forwardContext(forwardCtx, account), c, account, forwardBody, promptCacheKey, "")
+			})
 		}()
+		if errors.Is(err, service.ErrWalletIntakeUnavailable) {
+			c.Header("Retry-After", "3")
+			h.handleStreamingAwareError(c, http.StatusServiceUnavailable, "billing_unavailable", "Billing storage unavailable. Retry later.", streamStarted)
+			return
+		}
 		if service.IsUpstreamModerationDenied(err) {
 			return
 		}

@@ -251,6 +251,9 @@ func (s *OpenAIGatewayService) RecordUsage(ctx context.Context, input *OpenAIRec
 	if result == nil {
 		return errors.New("openai usage result is nil")
 	}
+	if intent := result.walletIntent; intent != nil {
+		ctx = context.WithValue(ctx, walletIntentKey{}, intent)
+	}
 	if result.RegionalMetered {
 		return nil
 	}
@@ -709,6 +712,9 @@ func (s *OpenAIGatewayService) RecordUsage(ctx context.Context, input *OpenAIRec
 
 	if billingErr != nil {
 		return billingErr
+	}
+	if result.walletIntent != nil {
+		result.walletIntent.close()
 	}
 	if !s.DurableUsageBillingEnabled() {
 		writeUsageLogBestEffort(ctx, s.usageLogRepo, usageLog, "service.openai_gateway")
