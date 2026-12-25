@@ -38,6 +38,7 @@ import (
 	"github.com/Wei-Shaw/sub2api/internal/service"
 	"github.com/google/uuid"
 	"github.com/lib/pq"
+	"golang.org/x/sync/singleflight"
 
 	entsql "entgo.io/ent/dialect/sql"
 	"entgo.io/ent/dialect/sql/sqljson"
@@ -52,6 +53,7 @@ import (
 //   - schedulerCache: 调度器缓存，用于在账号状态变更时同步快照
 type accountRepository struct {
 	routeReads chan struct{} // shared across transaction-scoped repository copies
+	slotReads  *singleflight.Group
 	client     *dbent.Client // Ent ORM 客户端
 	sql        sqlExecutor   // 原生 SQL 执行接口
 	// schedulerCache 用于在账号状态变更时主动同步快照到缓存，
@@ -155,9 +157,11 @@ func newAccountRepositoryWithSQL(client *dbent.Client, sqlq sqlExecutor, schedul
 	r := &accountRepository{client: client, sql: sqlq, schedulerCache: schedulerCache, oauth429RoutingModel: new(atomic.Pointer[string])}
 	if db, ok := sqlq.(*sql.DB); ok && db != nil {
 		if n := db.Stats().MaxOpenConnections; n >= 4 {
-			// Bound read snapshots before they borrow a connection. Leave at
-			// least the settlement permit budget available to other workloads.
-			r.routeReads = make(chan struct{}, n-min(32, n/4))
+			// Keep the existing budget for pools up to 128 connections.
+			// A larger pool also serves auth, billing and control-plane work.
+			// Do not let a burst of route snapshots scale to the entire pool.
+			r.routeReads = make(chan struct{}, min(96, n-n/4))
+			r.slotReads = new(singleflight.Group)
 		}
 	}
 	return r

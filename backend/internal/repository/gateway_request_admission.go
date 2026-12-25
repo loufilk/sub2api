@@ -2,6 +2,7 @@ package repository
 
 import (
 	"context"
+	"strconv"
 	"time"
 
 	entsql "entgo.io/ent/dialect/sql"
@@ -18,6 +19,30 @@ var _ service.SchedulingAccountWithParentReader = (*accountRepository)(nil)
 // Pool membership changes lock the row FOR UPDATE. KEY SHARE at confirmation
 // serializes with them without blocking routine last-used and quota writes.
 func (r *accountRepository) ReadAccountSlotPolicy(ctx context.Context, id int64, confirm bool) (service.AccountSlotPolicy, error) {
+	if err := ctx.Err(); err != nil {
+		return service.AccountSlotPolicy{}, err
+	}
+	// Only the tentative read may be joined. Each lease must independently
+	// confirm the committed policy after Redis, even during a burst.
+	_, scoped := service.ObserverGroupIDs(ctx)
+	if confirm || r.slotReads == nil || scoped || r.routeReadUsesTransaction(ctx) {
+		return r.readSlotPolicy(ctx, id, confirm)
+	}
+	wait := r.slotReads.DoChan(strconv.FormatInt(id, 10), func() (any, error) {
+		return r.readSlotPolicy(context.WithoutCancel(ctx), id, false)
+	})
+	select {
+	case <-ctx.Done():
+		return service.AccountSlotPolicy{}, ctx.Err()
+	case result := <-wait:
+		if result.Err != nil {
+			return service.AccountSlotPolicy{}, result.Err
+		}
+		return result.Val.(service.AccountSlotPolicy), ctx.Err()
+	}
+}
+
+func (r *accountRepository) readSlotPolicy(ctx context.Context, id int64, confirm bool) (service.AccountSlotPolicy, error) {
 	ctx, cancel := context.WithTimeout(ctx, 2*time.Second)
 	defer cancel()
 	var p service.AccountSlotPolicy

@@ -22,8 +22,9 @@ type walletSettlementBatches struct {
 }
 
 type walletSettlementBatch struct {
-	calls      []*walletSettlementCall
-	full, done chan struct{}
+	calls               []*walletSettlementCall
+	sealed              bool
+	full, started, done chan struct{}
 }
 
 type walletSettlementCall struct {
@@ -34,39 +35,72 @@ type walletSettlementCall struct {
 	err     error
 }
 
+// Keep at most one transaction and one collecting batch per wallet. This
+// includes journal replays, which would otherwise compete with live traffic
+// for the same key and quota rows. No SQL permit is held while waiting.
 func (b *walletSettlementBatches) submit(r *usageBillingRepository, call *walletSettlementCall) {
 	user := call.cmd.UserID
+	for {
+		if err := call.ctx.Err(); err != nil {
+			call.err = err
+			return
+		}
+		b.mu.Lock()
+		if b.open == nil {
+			b.open = make(map[int64]*walletSettlementBatch)
+		}
+		tail := b.open[user]
+		if tail == nil || tail.sealed {
+			group := &walletSettlementBatch{
+				calls: []*walletSettlementCall{call},
+				full:  make(chan struct{}), started: make(chan struct{}), done: make(chan struct{}),
+			}
+			b.open[user] = group
+			b.mu.Unlock()
+			b.run(r, user, group, tail)
+			return
+		}
+		if len(tail.calls) < walletReceiptBatchLimit {
+			tail.calls = append(tail.calls, call)
+			if len(tail.calls) == walletReceiptBatchLimit {
+				close(tail.full)
+			}
+			b.mu.Unlock()
+			// The leader owns this caller's inputs until settlement finishes.
+			<-tail.done
+			return
+		}
+		b.mu.Unlock()
+		select {
+		case <-tail.started:
+		case <-call.ctx.Done():
+			call.err = call.ctx.Err()
+			return
+		}
+	}
+}
+
+func (b *walletSettlementBatches) run(r *usageBillingRepository, user int64, group, previous *walletSettlementBatch) {
+	if previous != nil {
+		<-previous.done
+	} else {
+		select {
+		case <-time.After(walletReceiptWait):
+		case <-group.full:
+		}
+	}
 	b.mu.Lock()
-	if b.open == nil {
-		b.open = make(map[int64]*walletSettlementBatch)
-	}
-	group := b.open[user]
-	leader := group == nil
-	if leader {
-		group = &walletSettlementBatch{full: make(chan struct{}), done: make(chan struct{})}
-		b.open[user] = group
-	}
-	group.calls = append(group.calls, call)
-	if len(group.calls) == walletReceiptBatchLimit {
-		delete(b.open, user)
-		close(group.full)
-	}
+	group.sealed = true
+	close(group.started)
 	b.mu.Unlock()
-	if !leader {
-		// Never release the caller's input while the leader still owns it.
-		<-group.done
-		return
-	}
-	defer close(group.done)
-	select {
-	case <-time.After(walletReceiptWait):
-	case <-group.full:
-	}
-	b.mu.Lock()
-	if b.open[user] == group {
-		delete(b.open, user)
-	}
-	b.mu.Unlock()
+	defer func() {
+		b.mu.Lock()
+		if b.open[user] == group {
+			delete(b.open, user)
+		}
+		close(group.done)
+		b.mu.Unlock()
+	}()
 
 	ready := group.calls[:0]
 	for _, c := range group.calls {

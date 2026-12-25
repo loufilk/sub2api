@@ -92,11 +92,14 @@ func routeProjection(policyID *int64) predicate.Account {
 // The permit covers the read, not JSON hydration after Rows.Close. A caller
 // already holding a transaction reuses its connection without a second permit.
 func (r *accountRepository) readRouteEntities(ctx context.Context, filter predicate.Account, policyID *int64) ([]*dbent.Account, error) {
+	// Queueing and checking out a connection share the same read deadline.
+	read, cancel := context.WithTimeout(ctx, 2*time.Second)
+	defer cancel()
 	reader := r.accountTransactionScope(ctx)
 	inTx := r.routeReadUsesTransaction(ctx)
 	if dbent.TxFromContext(ctx) == nil && !inTx {
 		started := time.Now()
-		release, err := r.acquireRouteRead(ctx)
+		release, err := r.acquireRouteRead(read)
 		done := service.ObserveRouteRead(started, err)
 		if err != nil {
 			return nil, err
@@ -104,8 +107,6 @@ func (r *accountRepository) readRouteEntities(ctx context.Context, filter predic
 		defer release()
 		defer done()
 	}
-	read, cancel := context.WithTimeout(ctx, 2*time.Second)
-	defer cancel()
 	query := observerAccountQuery(read, reader.client.Account.Query()).
 		Where(filter, dbaccount.DeletedAtIsNil(), routeProjection(policyID))
 	if inTx {
