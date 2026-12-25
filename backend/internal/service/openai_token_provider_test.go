@@ -1095,17 +1095,136 @@ func TestOpenAIAuthConnectionEgressFallback(t *testing.T) {
 	require.NoError(t, send())
 }
 
-func TestOpenAIAuthConnectionEgressFallbackAllowsUnhydratedDirectAccount(t *testing.T) {
-	gateway := &OpenAIGatewayService{}
-	account := &Account{ID: 43, Platform: PlatformOpenAI, Type: AccountTypeOAuth}
+func TestOpenAIAuthConnectionEgressDirectAccount(t *testing.T) {
+	for _, accountType := range []string{AccountTypeOAuth, AccountTypeAPIKey} {
+		t.Run(accountType, func(t *testing.T) {
+			gateway := &OpenAIGatewayService{}
+			account := &Account{ID: 43, Platform: PlatformOpenAI, Type: accountType, Status: StatusActive, Schedulable: true}
+			require.NoError(t, gateway.fenceAuthConnectionEgress(t.Context(), nil, account))
+			account.PerformancePaused = true
+			requireEgressDenial(t, gateway.fenceAuthConnectionEgress(t.Context(), nil, account), "account_ineligible")
+			account.PerformancePaused = false
+			account.Schedulable = false
+			requireEgressDenial(t, gateway.fenceAuthConnectionEgress(t.Context(), nil, account), "account_ineligible")
+			account.Schedulable = true
+			account.Status = ""
+			requireEgressDenial(t, gateway.fenceAuthConnectionEgress(t.Context(), nil, account), "account_ineligible")
+			account.Status = StatusActive
+			gateway.requireLatestTurnAdmission = true
+			requireEgressDenial(t, gateway.fenceAuthConnectionEgress(t.Context(), nil, account), "latest_state_unavailable")
+		})
+	}
+}
 
-	require.NoError(t, gateway.fenceAuthConnectionEgress(t.Context(), nil, account))
-	account.PerformancePaused = true
-	requireEgressDenial(t, gateway.fenceAuthConnectionEgress(t.Context(), nil, account), "account_ineligible")
-	account.PerformancePaused = false
-	account.Status = StatusActive
-	account.Schedulable = false
-	requireEgressDenial(t, gateway.fenceAuthConnectionEgress(t.Context(), nil, account), "account_ineligible")
+type egressAccountReadRepo struct {
+	AccountRepository
+	account     *Account
+	err         error
+	panicOnRead bool
+	reads       int
+}
+
+func (r *egressAccountReadRepo) GetByID(context.Context, int64) (*Account, error) {
+	r.reads++
+	if r.panicOnRead {
+		panic("account read failed")
+	}
+	return r.account, r.err
+}
+
+func TestOpenAIAuthConnectionEgressLatestAccount(t *testing.T) {
+	future := time.Now().Add(time.Hour)
+	past := time.Now().Add(-time.Hour)
+	readErr := errors.New("latest account unavailable")
+	tests := []struct {
+		name        string
+		change      func(*Account)
+		missing     bool
+		err         error
+		panicOnRead bool
+		reason      string
+	}{
+		{name: "eligible"},
+		{name: "disabled", change: func(a *Account) { a.Status = "disabled" }, reason: "account_ineligible"},
+		{name: "missing status", change: func(a *Account) { a.Status = "" }, reason: "account_ineligible"},
+		{name: "unschedulable", change: func(a *Account) { a.Schedulable = false }, reason: "account_ineligible"},
+		{name: "paused", change: func(a *Account) { a.PerformancePaused = true }, reason: "account_ineligible"},
+		{name: "overloaded", change: func(a *Account) { a.OverloadUntil = &future }, reason: "account_ineligible"},
+		{name: "rate limited", change: func(a *Account) { a.RateLimitResetAt = &future }, reason: "account_ineligible"},
+		{name: "temporary cooldown", change: func(a *Account) { a.TempUnschedulableUntil = &future }, reason: "account_ineligible"},
+		{name: "expired", change: func(a *Account) { a.AutoPauseOnExpired, a.ExpiresAt = true, &past }, reason: "account_ineligible"},
+		{name: "wrong account", change: func(a *Account) { a.ID++ }, reason: "account_ineligible"},
+		{name: "missing account", missing: true, reason: "account_ineligible"},
+		{name: "read error", err: readErr, reason: "latest_state_unavailable"},
+		{name: "read panic", panicOnRead: true, reason: "latest_state_unavailable"},
+	}
+	for _, accountType := range []string{AccountTypeOAuth, AccountTypeAPIKey} {
+		t.Run(accountType, func(t *testing.T) {
+			for _, mode := range []struct {
+				name          string
+				requireLatest bool
+			}{{name: "direct"}, {name: "production", requireLatest: true}} {
+				t.Run(mode.name, func(t *testing.T) {
+					for _, tt := range tests {
+						t.Run(tt.name, func(t *testing.T) {
+							selected := &Account{ID: 43, Platform: PlatformOpenAI, Type: accountType, Status: StatusActive, Schedulable: true}
+							latest := *selected
+							if tt.change != nil {
+								tt.change(&latest)
+							}
+							repo := &egressAccountReadRepo{account: &latest, err: tt.err, panicOnRead: tt.panicOnRead}
+							if tt.missing {
+								repo.account = nil
+							}
+							gateway := &OpenAIGatewayService{accountRepo: repo, requireLatestTurnAdmission: mode.requireLatest}
+							err := gateway.fenceAuthConnectionEgress(t.Context(), nil, selected)
+							if tt.reason == "" {
+								require.NoError(t, err)
+							} else {
+								requireEgressDenial(t, err, tt.reason)
+							}
+							if tt.err != nil {
+								require.ErrorIs(t, err, tt.err)
+							}
+							require.Equal(t, 1, repo.reads)
+						})
+					}
+				})
+			}
+		})
+	}
+}
+
+type egressLocalAccountReader struct {
+	performanceLocalReader
+	reads int
+}
+
+func (r *egressLocalAccountReader) GetLocalAccounts(ctx context.Context, ids []int64) (map[int64]*Account, error) {
+	r.reads++
+	return r.performanceLocalReader.GetLocalAccounts(ctx, ids)
+}
+
+func TestOpenAIAuthConnectionEgressAPIKeyRegionalState(t *testing.T) {
+	selected := &Account{ID: 43, Platform: PlatformOpenAI, Type: AccountTypeAPIKey, Status: StatusActive, Schedulable: true}
+	latest := *selected
+	reader := &egressLocalAccountReader{performanceLocalReader: performanceLocalReader{account: &latest}}
+	gateway := &OpenAIGatewayService{schedulerSnapshot: &SchedulerSnapshotService{localSnapshotReader: reader}, requireLatestTurnAdmission: true}
+	require.NoError(t, gateway.fenceAuthConnectionEgress(t.Context(), nil, selected))
+	latest.PerformancePaused = true
+	requireEgressDenial(t, gateway.fenceAuthConnectionEgress(t.Context(), nil, selected), "account_ineligible")
+	latest.PerformancePaused = false
+	latest.Status = "disabled"
+	requireEgressDenial(t, gateway.fenceAuthConnectionEgress(t.Context(), nil, selected), "account_ineligible")
+	require.Equal(t, 3, reader.reads)
+}
+
+func TestOpenAIAuthConnectionEgressMissingAuthService(t *testing.T) {
+	account := &Account{ID: 43, Platform: PlatformOpenAI, Type: AccountTypeAPIKey, Status: StatusActive, Schedulable: true,
+		AuthConnectionID: "00000000-0000-0000-0000-000000000000", AuthConnectionRevision: 1}
+	gateway := &OpenAIGatewayService{}
+	err := gateway.fenceAuthConnectionEgress(t.Context(), nil, account)
+	require.EqualError(t, err, "authorization connection fence unavailable")
 }
 
 func TestOpenAIAuthConnectionEgressPauseSources(t *testing.T) {

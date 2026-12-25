@@ -74,18 +74,13 @@ func legacySelectionChanged() error {
 	return infraerrors.Conflict("OPENAI_CONNECTION_SELECTION_CHANGED", "Account authorization selection changed; retry with the current connection")
 }
 
-func readAccountForEgress(repo AccountRepository, ctx context.Context, id int64, fallback *Account) (account *Account, err error, recovered bool) {
+func readAccountForEgress(repo AccountRepository, ctx context.Context, id int64) (account *Account, err error) {
 	defer func() {
 		if recover() != nil {
-			if fallback != nil {
-				account, err, recovered = fallback, nil, true
-				return
-			}
-			account, err, recovered = nil, errors.New("account repository panicked while reading latest state"), true
+			account, err = nil, errors.New("account repository panicked while reading latest state")
 		}
 	}()
-	account, err = repo.GetByID(ctx, id)
-	return account, err, false
+	return repo.GetByID(ctx, id)
 }
 
 // Recheck the scheduled account after waits, without using the admission cache.
@@ -96,9 +91,8 @@ func (s *OpenAIGatewayService) checkAccountEgressEligibilityFallback(ctx context
 	_, legacyReader := s.accountRepo.(OpenAITurnAdmissionReader)
 	if s.accountRepo == nil && !local && !combined && !legacyReader && !s.requireLatestTurnAdmission &&
 		(a == nil || a.gatewayProtocolSource == nil) {
-		// Lightweight direct-call clients without an authoritative repository
-		// use the same supplied-account check as admission and test fixtures.
-		if a == nil || a.PerformancePaused || (a.Status != "" && !a.IsSchedulable()) {
+		// Direct-call clients without a repository must supply eligible state.
+		if a == nil || !a.IsSchedulable() {
 			return denyOpenAITurn("account_ineligible")
 		}
 		return nil
@@ -123,7 +117,6 @@ func (s *OpenAIGatewayService) checkAccountEgressEligibilityFallback(ctx context
 	var latest *Account
 	var liveGroup *Group
 	var err error
-	accountReadFallback := false
 	switch {
 	case local && groupID != 0:
 		gateway := gatewayAccountReader(s.accountRepo, s.schedulerSnapshot)
@@ -161,29 +154,11 @@ func (s *OpenAIGatewayService) checkAccountEgressEligibilityFallback(ctx context
 		if admission, ok := s.accountRepo.(OpenAITurnAdmissionReader); ok {
 			latest, _, err = admission.GetOpenAITurnAdmission(ctx, a.ID)
 		} else {
-			fallback := a
-			if s.requireLatestTurnAdmission {
-				fallback = nil
-			}
-			latest, err, accountReadFallback = readAccountForEgress(s.accountRepo, ctx, a.ID, fallback)
-			if !accountReadFallback && err == nil && latest != nil && a.Type == AccountTypeAPIKey && !s.requireLatestTurnAdmission &&
-				(latest.Status == "" || !latest.Schedulable) {
-				latest, accountReadFallback = a, true
-			}
+			latest, err = readAccountForEgress(s.accountRepo, ctx, a.ID)
 		}
 	case s.requireLatestTurnAdmission:
 		return denyOpenAITurn("latest_state_unavailable")
 	default:
-		// Pure DB-less unit-test fixtures (requireLatestTurnAdmission == false,
-		// accountRepo == nil, localSnapshotReader == nil): if Status was not
-		// populated (un-hydrated fixture struct), only check PerformancePaused;
-		// otherwise enforce full IsSchedulable() + PerformancePaused.
-		if a.Status == "" {
-			if a.PerformancePaused {
-				return denyOpenAITurn("account_ineligible")
-			}
-			return nil
-		}
 		latest = a
 	}
 	if err != nil {
@@ -195,7 +170,7 @@ func (s *OpenAIGatewayService) checkAccountEgressEligibilityFallback(ctx context
 			return denyOpenAITurn("account_ineligible")
 		}
 	}
-	if latest == nil || latest.ID != a.ID || latest.PerformancePaused || (!accountReadFallback && !latest.IsSchedulable()) {
+	if latest == nil || latest.ID != a.ID || !latest.IsSchedulable() {
 		return denyOpenAITurn("account_ineligible")
 	}
 	if !local && !combined {
@@ -240,12 +215,6 @@ func consumePreSendGatewayAdmission(ctx context.Context, id int64) bool {
 // cannot inherit cookies or ticket state from the parent.
 func (s *OpenAIGatewayService) fenceAuthConnectionEgress(ctx context.Context, req *http.Request, a *Account) error {
 	if a == nil || (a.AuthConnectionID == "" && !a.IsOpenAI()) {
-		return nil
-	}
-	// API-key direct-call fixtures and legacy embedders do not have an
-	// authoritative account repository. Their initial admission already owns
-	// scheduling checks, and there is no OAuth connection fence to revalidate.
-	if s.accountRepo == nil && a.Type == AccountTypeAPIKey && a.gatewayProtocolSource == nil && !a.requiresCommittedPauseCheck {
 		return nil
 	}
 	if a.requiresCommittedPauseCheck && a.PerformancePaused {
