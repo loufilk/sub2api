@@ -9,6 +9,7 @@ import (
 	"strings"
 	"sync"
 
+	"github.com/Wei-Shaw/sub2api/internal/config"
 	"github.com/klauspost/compress/zstd"
 )
 
@@ -16,11 +17,14 @@ import (
 // for Responses request bodies sent to the ChatGPT Codex backend.
 const codexRequestContentEncoding = "zstd"
 
-// codexRequestZstdEncoder is shared by all requests. EncodeAll is safe for
-// concurrent use; SpeedDefault corresponds to zstd level 3, the level used by
-// the official Codex client.
+// EncodeAll is safe for concurrent use. Keep the standard level for full
+// builds. Distill favors encoding speed for large Chat and image requests.
 var codexRequestZstdEncoder = sync.OnceValues(func() (*zstd.Encoder, error) {
-	return zstd.NewWriter(nil, zstd.WithEncoderLevel(zstd.SpeedDefault))
+	level := zstd.SpeedDefault
+	if config.DistillBuild {
+		level = zstd.SpeedFastest
+	}
+	return zstd.NewWriter(nil, zstd.WithEncoderLevel(level))
 })
 
 // codexResponsesEndpoint is the parsed form of chatgptCodexURL.
@@ -75,7 +79,7 @@ func applyCodexRequestCompression(req *http.Request, account *Account) error {
 	// Leave room for incompressible inline assets without repeatedly growing
 	// and copying the compressed buffer. Retain just the output on highly
 	// compressible inputs where the reservation would outlive this call.
-	compressed := encoder.EncodeAll(body, make([]byte, 0, len(body)))
+	compressed := encoder.EncodeAll(body, make([]byte, 0, encoder.MaxEncodedSize(len(body))))
 	if cap(compressed) > 256<<10 && len(compressed) < cap(compressed)/4 {
 		compressed = bytes.Clone(compressed)
 	}

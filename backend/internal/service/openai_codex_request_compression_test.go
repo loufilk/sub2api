@@ -5,7 +5,9 @@ package service
 import (
 	"bytes"
 	"context"
+	"encoding/base64"
 	"io"
+	"math/rand/v2"
 	"net/http"
 	"net/http/httptest"
 	"strings"
@@ -54,6 +56,24 @@ func codexCompressionTestBody() []byte {
 	return []byte(`{"model":"gpt-5.4","input":[` +
 		strings.Repeat(`{"type":"message","role":"user","content":[{"type":"input_text","text":"hello world"}]},`, 200) +
 		`{"type":"message","role":"user","content":[{"type":"input_text","text":"done"}]}],"stream":true}`)
+}
+
+func TestApplyCodexRequestCompressionLargeReplay(t *testing.T) {
+	raw := make([]byte, 1<<20)
+	_, err := rand.NewChaCha8([32]byte{17}).Read(raw)
+	require.NoError(t, err)
+	for _, data := range []string{base64.StdEncoding.EncodeToString(raw), strings.Repeat("AAAA", 1<<18)} {
+		body := []byte(`{"model":"gpt-6.3-astra","input":[{"role":"user","content":[{"type":"input_image","image_url":"data:image/png;base64,` + data + `"}]}]}`)
+		request := newCodexUpstreamTestRequest(t, chatgptCodexURL, body)
+		request.GetBody = openAIWireGetBody(body)
+		require.NoError(t, applyCodexRequestCompression(request, codexCompressionEnabledAccount()))
+		compressed, err := readOpenAIWireBody(request.GetBody)
+		require.NoError(t, err)
+		require.EqualValues(t, request.ContentLength, len(compressed))
+		require.Equal(t, compressed, readRequestBody(t, request.Body))
+		require.Equal(t, body, decodeZstd(t, compressed))
+		require.LessOrEqual(t, cap(compressed), max(256<<10, 4*len(compressed)))
+	}
 }
 
 func TestApplyCodexRequestCompressionCompressesCodexResponses(t *testing.T) {
