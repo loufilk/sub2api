@@ -192,6 +192,16 @@ func (h *OpenAIGatewayHandler) Images(c *gin.Context) {
 	requestCtx := service.WithOpenAIImagesEndpoint(service.WithOpenAIImageGenerationIntent(c.Request.Context()))
 	requestCtx = parsed.WithModelAuthorization(requestCtx, channelMapping.MappedModel)
 	requestCtx = service.WithImageBillingModel(requestCtx, clientRequestedUsageFields(c, channelMapping, requestModel, ""))
+	requestCtx = h.gatewayService.WithImage400Policy(requestCtx, apiKey, routingModel)
+	var imageRetry *service.ImageHTTP400Retry
+	respondOriginal := func(r *service.ImageHTTP400Retry) {
+		original := r.Original
+		if billingResponse != nil {
+			billingResponse.writeErrorResponse(original.StatusCode, original.ErrorType, original.Code, original.Message)
+		} else {
+			r.WriteOriginal(c)
+		}
+	}
 
 	maxAccountSwitches := h.maxAccountSwitches
 	switchCount := 0
@@ -207,14 +217,27 @@ func (h *OpenAIGatewayHandler) Images(c *gin.Context) {
 
 	for {
 		reqLog.Debug("openai.images.account_selecting", zap.Int("excluded_account_count", len(failedAccountIDs)))
+		capability := parsed.RequiredCapabilityForModel(channelMapping.MappedModel)
+		if imageRetry != nil {
+			capability = service.OpenAIImagesCapabilityAPIKey
+		}
 		selection, scheduleDecision, err := h.gatewayService.SelectAccountWithSchedulerForImages(
 			requestCtx,
 			apiKey.GroupID,
 			sessionHash,
 			routingModel,
 			failedAccountIDs,
-			parsed.RequiredCapabilityForModel(channelMapping.MappedModel),
+			capability,
 		)
+		if imageRetry != nil && (err != nil || selection == nil || !imageRetry.Matches(selection.Account)) {
+			if selection != nil && selection.ReleaseFunc != nil {
+				selection.ReleaseFunc()
+			}
+			reqLog.Warn("openai.images.fallback_unavailable", zap.Int64("account_id", imageRetry.AccountID()), zap.Error(err))
+			stopJSONKeepalive()
+			respondOriginal(imageRetry)
+			return
+		}
 		if err != nil {
 			err = rpmAdmission.selectionError(err)
 			if isOpenAIRPMError(err) {
@@ -323,8 +346,14 @@ func (h *OpenAIGatewayHandler) Images(c *gin.Context) {
 					accountReleaseFunc()
 				}
 			}()
+			if imageRetry != nil && failoverClientGone(c) {
+				return nil, context.Canceled
+			}
 			return h.gatewayService.ForwardImages(rpmAdmission.forwardContext(requestCtx, account), c, account, body, parsed, channelMapping.MappedModel)
 		}()
+		if imageRetry != nil && errors.Is(err, context.Canceled) && failoverClientGone(c) {
+			return
+		}
 		if service.IsUpstreamModerationDenied(err) {
 			return
 		}
@@ -355,6 +384,28 @@ func (h *OpenAIGatewayHandler) Images(c *gin.Context) {
 				if imageSafetyRefusal {
 					h.recordOpenAIImagesSafetyRefusal(c, apiKey, account, clientRequestModel, parsed.Prompt, imageUpstreamErr)
 				}
+			}
+			var retry *service.ImageHTTP400Retry
+			if errors.As(err, &retry) {
+				h.gatewayService.ReportOpenAIAccountScheduleResult(account, openAIAccountScheduleModel(c, account, requestModel, false, result), true, nil, err)
+				if imageRetry != nil || result != nil || failoverClientGone(c) ||
+					service.OpenAIImagesJSONKeepaliveAdjustedWrittenSize(c) != writerSizeBeforeForward {
+					stopJSONKeepalive()
+					respondOriginal(retry)
+					return
+				}
+				// Reuse the original user slot, reservation and request identity. The
+				// supplier gets its own account admission, concurrency slot and audit.
+				imageRetry = retry
+				failedAccountIDs[account.ID] = struct{}{}
+				sessionHash = ""
+				routingModel = retry.Model()
+				channelMapping.Mapped, channelMapping.MappedModel = true, routingModel
+				requestCtx = retry.ForTarget(requestCtx)
+				requestCtx = service.WithImageBillingModel(requestCtx, clientRequestedUsageFields(c, channelMapping, requestModel, ""))
+				h.gatewayService.RecordOpenAIAccountSwitch()
+				reqLog.Info("openai.images.http400_fallback", zap.Int64("source_id", account.ID), zap.Int64("target_id", retry.AccountID()), zap.String("target_model", routingModel))
+				continue
 			}
 			if result != nil && result.ImageCount > 0 {
 				reqLog.Warn("openai.images.forward_partial_error_with_image_result",
@@ -389,6 +440,11 @@ func (h *OpenAIGatewayHandler) Images(c *gin.Context) {
 				var failoverErr *service.UpstreamFailoverError
 				if errors.As(err, &failoverErr) {
 					h.gatewayService.ReportOpenAIAccountScheduleResult(account, openAIAccountScheduleModel(c, account, requestModel, false, result), false, nil, err)
+					if imageRetry != nil {
+						stopJSONKeepalive()
+						h.handleFailoverExhausted(c, failoverErr, streamStarted)
+						return
+					}
 					if service.OpenAIImagesJSONKeepaliveAdjustedWrittenSize(c) != writerSizeBeforeForward {
 						reqLog.Warn("openai.images.upstream_failover_skipped_after_flush",
 							zap.Int64("account_id", account.ID),
