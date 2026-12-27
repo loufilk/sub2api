@@ -426,6 +426,8 @@ func (h *SettingHandler) GetSettings(c *gin.Context) {
 		GrokCrossClientModelMapEnabled:       settings.GrokCrossClientModelMapEnabled,
 		GrokDefaultBaseURLMode:               settings.GrokDefaultBaseURLMode,
 		GrokVideoSourceURLEnabled:            settings.GrokVideoSourceURLEnabled,
+		OpenAIChatImageIntegrityEnabled:      settings.OpenAIChatImageIntegrityEnabled,
+		OpenAIPrompt9900FailoverEnabled:      settings.OpenAIPrompt9900FailoverEnabled,
 		OpenAI409OmitEncryptedHistoryEnabled: settings.OpenAI409OmitEncryptedHistoryEnabled,
 		OpenAISameUserContinuationEnabled:    settings.OpenAISameUserContinuationEnabled,
 		OpenAI400OmitEncryptedHistoryEnabled: settings.OpenAI400OmitEncryptedHistoryEnabled,

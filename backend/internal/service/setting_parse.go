@@ -223,6 +223,8 @@ func (s *SettingService) InitializeDefaultSettings(ctx context.Context) error {
 		SettingKeyGrokCrossClientModelMapEnabled:       "true",
 		SettingKeyGrokDefaultBaseURLMode:               GrokDefaultBaseURLModeCLI,
 		SettingKeyGrokVideoSourceURLEnabled:            "false",
+		SettingKeyOpenAIChatImageIntegrityEnabled:      "false",
+		SettingKeyOpenAIPrompt9900FailoverEnabled:      "false",
 		SettingKeyOpenAI409OmitEncryptedHistoryEnabled: "false",
 		SettingKeyOpenAISameUserContinuationEnabled:    "false",
 		SettingKeyOpenAI400OmitEncryptedHistoryEnabled: "false",
@@ -916,6 +918,8 @@ func (s *SettingService) parseSettings(settings map[string]string) *SystemSettin
 	result.GrokCrossClientModelMapEnabled = !isFalseSettingValue(settings[SettingKeyGrokCrossClientModelMapEnabled])
 	result.GrokDefaultBaseURLMode = normalizeGrokDefaultBaseURLMode(settings[SettingKeyGrokDefaultBaseURLMode])
 	result.GrokVideoSourceURLEnabled = settings[SettingKeyGrokVideoSourceURLEnabled] == "true"
+	result.OpenAIChatImageIntegrityEnabled = settings[SettingKeyOpenAIChatImageIntegrityEnabled] == "true"
+	result.OpenAIPrompt9900FailoverEnabled = settings[SettingKeyOpenAIPrompt9900FailoverEnabled] == "true"
 	result.OpenAI409OmitEncryptedHistoryEnabled = settings[SettingKeyOpenAI409OmitEncryptedHistoryEnabled] == "true"
 	result.OpenAISameUserContinuationEnabled = settings[SettingKeyOpenAISameUserContinuationEnabled] == "true"
 	result.OpenAI400OmitEncryptedHistoryEnabled = settings[SettingKeyOpenAI400OmitEncryptedHistoryEnabled] == "true"

@@ -5738,6 +5738,46 @@
                   />
                 </div>
 
+              <div
+                class="flex items-center justify-between gap-5 border-b border-gray-100 pb-5 dark:border-dark-700 md:col-span-2"
+                data-testid="chat-image-integrity-settings"
+              >
+                <div>
+                  <span id="chat-image-title" class="text-sm font-medium text-gray-700 dark:text-gray-300">
+                    {{ t("admin.settings.gatewayForwarding.chatImageIntegrity") }}
+                  </span>
+                  <p id="chat-image-help" class="mt-1 max-w-2xl text-xs leading-5 text-gray-500 dark:text-gray-400">
+                    {{ t("admin.settings.gatewayForwarding.chatImageIntegrityHint") }}
+                  </p>
+                </div>
+                <Toggle
+                  v-model="form.openai_chat_image_integrity_enabled"
+                  data-testid="chat-image-integrity-toggle"
+                  aria-labelledby="chat-image-title"
+                  aria-describedby="chat-image-help"
+                />
+              </div>
+
+              <div
+                class="flex items-center justify-between gap-5 border-b border-gray-100 pb-5 dark:border-dark-700 md:col-span-2"
+                data-testid="prompt-9900-failover-settings"
+              >
+                <div>
+                  <span id="prompt-9900-title" class="text-sm font-medium text-gray-700 dark:text-gray-300">
+                    {{ t("admin.settings.gatewayForwarding.prompt9900Failover") }}
+                  </span>
+                  <p id="prompt-9900-help" class="mt-1 max-w-2xl text-xs leading-5 text-gray-500 dark:text-gray-400">
+                    {{ t("admin.settings.gatewayForwarding.prompt9900FailoverHint") }}
+                  </p>
+                </div>
+                <Toggle
+                  v-model="form.openai_prompt_9900_failover_enabled"
+                  data-testid="prompt-9900-failover-toggle"
+                  aria-labelledby="prompt-9900-title"
+                  aria-describedby="prompt-9900-help"
+                />
+              </div>
+
               <EncryptedHistory409Settings
                 v-model="form.openai_409_omit_encrypted_history_enabled"
                 v-model:same-user="form.openai_same_user_continuation_enabled"
@@ -11149,6 +11189,8 @@ const form = reactive<SettingsForm>({
   grok_cross_client_model_map_enabled: false,
   grok_default_base_url_mode: "cli",
   grok_video_source_url_enabled: false,
+  openai_chat_image_integrity_enabled: false,
+  openai_prompt_9900_failover_enabled: false,
   openai_409_omit_encrypted_history_enabled: false,
   openai_same_user_continuation_enabled: false,
   openai_400_omit_encrypted_history_enabled: false,
@@ -12958,6 +13000,8 @@ async function saveSettings() {
         form.grok_cross_client_model_map_enabled,
       grok_default_base_url_mode: form.grok_default_base_url_mode,
       grok_video_source_url_enabled: form.grok_video_source_url_enabled,
+      openai_chat_image_integrity_enabled: form.openai_chat_image_integrity_enabled,
+      openai_prompt_9900_failover_enabled: form.openai_prompt_9900_failover_enabled,
       openai_409_omit_encrypted_history_enabled: form.openai_409_omit_encrypted_history_enabled,
       openai_same_user_continuation_enabled: form.openai_same_user_continuation_enabled,
       openai_400_omit_encrypted_history_enabled: form.openai_400_omit_encrypted_history_enabled,

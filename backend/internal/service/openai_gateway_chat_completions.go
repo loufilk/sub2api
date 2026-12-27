@@ -1094,6 +1094,11 @@ func (s *OpenAIGatewayService) handleChatBufferedStreamingResponse(
 	acc.SupplementResponseOutput(finalResponse)
 
 	chatResp := apicompat.ResponsesToChatCompletions(finalResponse, originalModel)
+	if chatResp.Usage != nil && chatResp.Usage.PromptTokens == 9900 {
+		if rejected := checkChatPrompt9900(c, account, &usage, requestID); rejected != nil {
+			return nil, rejected
+		}
+	}
 
 	if s.responseHeaderFilter != nil {
 		responseheaders.WriteFilteredHeaders(c.Writer.Header(), resp.Header, s.responseHeaderFilter)

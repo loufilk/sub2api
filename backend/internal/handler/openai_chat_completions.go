@@ -190,9 +190,11 @@ func (h *OpenAIGatewayHandler) ChatCompletions(c *gin.Context) {
 	sessionHash := h.gatewayService.GenerateSessionHash(c, body)
 	promptCacheKey := h.gatewayService.ExtractSessionID(c, body)
 
+	h.gatewayService.BindChatImageChecks(c, env, body)
 	maxAccountSwitches := h.maxAccountSwitches
 	switchCount := 0
 	var forbiddenBudget grokForbiddenFailoverBudget
+	imageRejections := 0
 	profitVetoCount := 0
 	failedAccountIDs := make(map[int64]struct{})
 	sameAccountRetryCount := make(map[int64]int)
@@ -511,6 +513,30 @@ func (h *OpenAIGatewayHandler) ChatCompletions(c *gin.Context) {
 			} else {
 				var failoverErr *service.UpstreamFailoverError
 				if errors.As(err, &failoverErr) {
+					if failoverErr.Reason == service.OpenAIPrompt9900Reason || failoverErr.Reason == service.OpenAIImageTransferReason {
+						imageRejections++
+						maxAccountSwitches = min(maxAccountSwitches, switchCount+service.OpenAIImageMaxSwitches)
+						event := "openai_chat_completions.image_transfer_blocked"
+						if failoverErr.Reason == service.OpenAIPrompt9900Reason {
+							event = "openai_chat_completions.prompt_9900_blocked"
+						}
+						reqLog.Warn(event,
+							zap.Int("image_rejections", imageRejections),
+							zap.Int64("account_id", account.ID),
+							zap.Int("switch_count", switchCount),
+							zap.Int("max_switches", maxAccountSwitches))
+						if imageRejections >= 1+service.OpenAIImageMaxSwitches {
+							// This is our image safeguard, not a provider 429. Do not
+							// feed it into the provider cooldown or retry machinery.
+							if !failoverClientGone(c) && !c.Writer.Written() {
+								const msg = "Image verification failed on three upstream accounts. Please retry later."
+								c.Header("Retry-After", "3")
+								service.SetOpsUpstreamError(c, http.StatusBadGateway, msg, "")
+								h.handleStreamingAwareErrorWithCode(c, http.StatusTooManyRequests, "rate_limit_error", "image_input_retry_exhausted", msg, streamStarted, false)
+							}
+							return
+						}
+					}
 					if failoverClientGone(c) {
 						reqLog.Info("openai_chat_completions.failover_aborted_client_disconnected",
 							zap.Int64("account_id", account.ID),

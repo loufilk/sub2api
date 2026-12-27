@@ -623,6 +623,10 @@ export default {
         saveFailed: 'Failed to save OpenCode Go usage refresh settings'
       },
       gatewayForwarding: {
+        chatImageIntegrity: 'Check image integrity before forwarding',
+        chatImageIntegrityHint: 'Compare the number, order, content and explicit detail of user images in Chat requests before sending. If an image is lost or changed, try up to two other accounts. Three failed checks return HTTP 429 without a charge. Works with streaming and non-streaming requests of any image or token count.',
+        prompt9900Failover: 'Astra short replies with 9,900 input tokens (optional)',
+        prompt9900FailoverHint: 'For non-streaming image requests, retry only when 9,900 input tokens include 9,728 cached tokens and the output is 49 tokens. This historical pattern may produce false positives. Requests with tools or output already sent are excluded. Only a successful response is billed. Three anomalies return HTTP 429.',
         omitEncryptedHistory409: 'Omit encrypted content on 409',
         omitEncryptedHistory409Hint: 'Off by default. HTTP Responses and WebSocket turns proven unsent can automatically continue on an eligible account from the available readable task and completed tool results, starting a new upstream conversation when needed. Old opaque history may be lost; no confirmation or new client session is required. When enabled, successfully delivered tasks may retain readable context in the internal shared store for up to 30 minutes, limited to eight records and 512 KiB per user/API key, solely for the same task. Context bodies are not logged. Requests with no readable clues, uncertain delivery or store failures remain protected. Already-sent generations and completed tools are not automatically replayed; upstream acceptance is not guaranteed.',
         sameUserContinuation: 'Continue across API keys and groups for the same user',

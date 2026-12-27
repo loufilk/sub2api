@@ -354,6 +354,8 @@ type SystemSettings struct {
 	GrokCrossClientModelMapEnabled       bool   `json:"grok_cross_client_model_map_enabled"`
 	GrokDefaultBaseURLMode               string `json:"grok_default_base_url_mode"`
 	GrokVideoSourceURLEnabled            bool   `json:"grok_video_source_url_enabled"`
+	OpenAIChatImageIntegrityEnabled      bool   `json:"openai_chat_image_integrity_enabled"`
+	OpenAIPrompt9900FailoverEnabled      bool   `json:"openai_prompt_9900_failover_enabled"`
 	OpenAI409OmitEncryptedHistoryEnabled bool   `json:"openai_409_omit_encrypted_history_enabled"`
 	OpenAISameUserContinuationEnabled    bool   `json:"openai_same_user_continuation_enabled"`
 	OpenAI400OmitEncryptedHistoryEnabled bool   `json:"openai_400_omit_encrypted_history_enabled"`

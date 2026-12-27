@@ -95,6 +95,7 @@ func (s *SettingService) UpdateSettingsWithAuthSourceDefaultsOmitting(ctx contex
 // it omitted, so in that case the caches are rebuilt from storage rather than
 // from the request struct.
 func (s *SettingService) refreshCachedSettingsAfterWrite(ctx context.Context, settings *SystemSettings, omitted OmittedSettingKeys) {
+	s.chatImagePolicy.invalidate()
 	if len(omitted) == 0 {
 		s.refreshCachedSettings(settings)
 		return
@@ -524,6 +525,8 @@ func (s *SettingService) buildSystemSettingsUpdates(ctx context.Context, setting
 	updates[SettingKeyGrokCrossClientModelMapEnabled] = strconv.FormatBool(settings.GrokCrossClientModelMapEnabled)
 	updates[SettingKeyGrokDefaultBaseURLMode] = normalizeGrokDefaultBaseURLMode(settings.GrokDefaultBaseURLMode)
 	updates[SettingKeyGrokVideoSourceURLEnabled] = strconv.FormatBool(settings.GrokVideoSourceURLEnabled)
+	updates[SettingKeyOpenAIChatImageIntegrityEnabled] = strconv.FormatBool(settings.OpenAIChatImageIntegrityEnabled)
+	updates[SettingKeyOpenAIPrompt9900FailoverEnabled] = strconv.FormatBool(settings.OpenAIPrompt9900FailoverEnabled)
 	updates[SettingKeyOpenAI409OmitEncryptedHistoryEnabled] = strconv.FormatBool(settings.OpenAI409OmitEncryptedHistoryEnabled)
 	updates[SettingKeyOpenAISameUserContinuationEnabled] = strconv.FormatBool(settings.OpenAISameUserContinuationEnabled)
 	updates[SettingKeyOpenAI400OmitEncryptedHistoryEnabled] = strconv.FormatBool(settings.OpenAI400OmitEncryptedHistoryEnabled)

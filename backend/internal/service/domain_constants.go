@@ -590,6 +590,8 @@ const (
 	// media URL as video.source_url to Grok video status responses. video.url
 	// stays the authenticated Sub2API content proxy. Default false.
 	SettingKeyGrokVideoSourceURLEnabled            = "grok_video_source_url_enabled"
+	SettingKeyOpenAIChatImageIntegrityEnabled      = "openai_chat_image_integrity_enabled"
+	SettingKeyOpenAIPrompt9900FailoverEnabled      = "openai_prompt_9900_failover_enabled"
 	SettingKeyOpenAI409OmitEncryptedHistoryEnabled = "openai_409_omit_encrypted_history_enabled"
 	SettingKeyOpenAISameUserContinuationEnabled    = "openai_same_user_continuation_enabled"
 	SettingKeyOpenAI400OmitEncryptedHistoryEnabled = "openai_400_omit_encrypted_history_enabled"

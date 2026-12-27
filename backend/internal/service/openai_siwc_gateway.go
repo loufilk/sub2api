@@ -101,7 +101,7 @@ func normalizeSIWCBody(body []byte) ([]byte, error) {
 	return json.Marshal(payload)
 }
 
-func (s *OpenAIGatewayService) buildSIWCRequest(ctx context.Context, c *gin.Context, body []byte, token string) (*http.Request, error) {
+func (s *OpenAIGatewayService) buildSIWCRequest(ctx context.Context, c *gin.Context, account *Account, body []byte, token string) (*http.Request, error) {
 	if suffix := openAIResponsesRequestPathSuffix(c); suffix != "" {
 		return nil, infraerrors.BadRequest("OPENAI_SIWC_UNSUPPORTED_ENDPOINT", "SIWC supports /v1/responses; compact and other endpoints are unavailable")
 	}
@@ -111,6 +111,9 @@ func (s *OpenAIGatewayService) buildSIWCRequest(ctx context.Context, c *gin.Cont
 	normalized, err := normalizeSIWCBody(body)
 	if err != nil {
 		return nil, err
+	}
+	if rejected := verifyChatImages(c, account, normalized, true); rejected != nil {
+		return nil, rejected
 	}
 	req, err := http.NewRequestWithContext(ctx, http.MethodPost, "https://api.openai.com/v1/responses", bytes.NewReader(normalized))
 	if err != nil {

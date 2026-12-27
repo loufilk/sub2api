@@ -104,7 +104,7 @@ func NewDistillHTTPFixture(t *testing.T, upstream service.HTTPUpstream) *Distill
 	auth := service.NewOpenAIOAuthReauthService(NewOpenAIOAuthReauthRepository(raw.db), nil, nil, nil, nil, false, nil, nil)
 	scheduler := service.NewSchedulerSnapshotService(NewSchedulerCache(redis), nil, accounts, groups, cfg)
 	t.Cleanup(scheduler.Stop)
-	gateway := service.NewOpenAIGatewayService(accounts, nil, NewUsageLogRepository(client, raw.db), ledger, users, nil, rates, NewGatewayCache(redis), cfg, scheduler, slots, service.NewBillingService(cfg, nil), nil, balance, upstream, &service.DeferredService{}, nil, nil, nil, nil, nil, nil, nil, service.WithOpenAIAuthConnections(auth))
+	gateway := service.NewOpenAIGatewayService(accounts, nil, NewUsageLogRepository(client, raw.db), ledger, users, nil, rates, NewGatewayCache(redis), cfg, scheduler, slots, service.NewBillingService(cfg, nil), nil, balance, upstream, &service.DeferredService{}, nil, nil, nil, nil, nil, service.NewSettingService(settings, cfg), nil, service.WithOpenAIAuthConnections(auth))
 	gateway.SetGroupAntiDistillationService(protection)
 	t.Cleanup(gateway.StopOpenAICodexTicketHarvester)
 	t.Cleanup(gateway.CloseOpenAIWSPool)

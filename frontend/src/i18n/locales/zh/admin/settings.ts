@@ -616,6 +616,10 @@ export default {
         saveFailed: '保存 OpenCode Go 用量刷新设置失败'
       },
       gatewayForwarding: {
+        chatImageIntegrity: '图片转发完整性保护',
+        chatImageIntegrityHint: '发送前核对 Chat 请求中用户图片的数量、顺序、内容和指定的 detail。发现图片丢失或被改写时，拦截并尝试其他可用账号，最多换 2 次。连续 3 次异常时返回 429，不扣费。支持流式和非流式，无需指定帧数或 token 数。',
+        prompt9900Failover: 'Astra 9,900 短回复保护（可选）',
+        prompt9900FailoverHint: '仅在非流式图片请求同时出现 9,900 输入、9,728 缓存读取和 49 输出时换号。该组合来自历史异常，仍可能误判。已输出内容或带工具的请求不重放。只计最终成功的一笔，连续 3 次异常时返回 429。',
         omitEncryptedHistory409: '409 省略加密内容',
         omitEncryptedHistory409Hint: '默认关闭。HTTP Responses 和已确认当前轮尚未发送的 WebSocket 可基于现存可读任务及已完成工具结果，自动选择合格账号并在需要时建立新的上游会话；旧不可读历史可能丢失，无需确认或重开客户端会话。启用后，成功交付的任务可在内部共享存储保留最多 30 分钟的可读上下文，每个用户/API Key 最多八条、合计 512 KiB，仅供同一任务恢复，不写正文日志。无可读线索、交付未确认和存储故障仍受保护。不会自动重放已发送的生成或已完成工具，不能保证上游接受。',
         sameUserContinuation: '同一用户跨 Key、跨分组续聊',

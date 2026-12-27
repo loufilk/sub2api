@@ -748,6 +748,11 @@ func (s *OpenAIGatewayService) bufferRawChatCompletions(
 		upstreamRequestID := firstNonEmpty(requestID, resp.Header.Get("xai-request-id"))
 		return nil, newGrokMissingUsageFailoverError(c, account, upstreamRequestID)
 	}
+	if usage.InputTokens == 9900 {
+		if rejected := checkChatPrompt9900(c, account, &usage, requestID); rejected != nil {
+			return nil, rejected
+		}
+	}
 	respBody, err = normalizeMistralChatResponse(account, respBody, false)
 	if err != nil {
 		writeChatCompletionsError(c, http.StatusBadGateway, "api_error", "Failed to parse upstream response")
