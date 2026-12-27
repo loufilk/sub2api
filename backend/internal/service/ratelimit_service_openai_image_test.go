@@ -101,6 +101,7 @@ func TestOpenAIGatewayServiceForwardImages_ImageRateLimitReturnsFailoverAndCools
 	parsed, err := svc.ParseOpenAIImagesRequest(c, body)
 	require.NoError(t, err)
 	account := &Account{
+		Status: StatusActive, Schedulable: true,
 		ID:       204,
 		Name:     "openai-oauth",
 		Platform: PlatformOpenAI,
@@ -161,6 +162,7 @@ func TestOpenAIGatewayServiceForwardImages_TextFallbackDoesNotCoolImageCapabilit
 		},
 	}
 
+	repo.accountsByID = map[int64]*Account{account.ID: account}
 	result, err := svc.ForwardImages(context.Background(), c, account, body, parsed, "")
 
 	require.Nil(t, result)
@@ -216,6 +218,7 @@ func TestOpenAIGatewayServiceForwardImages_StructuredUnavailableCoolsImageCapabi
 	}
 
 	before := time.Now()
+	repo.accountsByID = map[int64]*Account{account.ID: account}
 	result, err := svc.ForwardImages(context.Background(), c, account, body, parsed, "")
 
 	require.Nil(t, result)
@@ -269,6 +272,7 @@ func TestOpenAIGatewayServiceForwardImages_CapabilityLossCoolsImageScope(t *test
 	parsed, err := svc.ParseOpenAIImagesRequest(c, body)
 	require.NoError(t, err)
 	account := &Account{
+		Status: StatusActive, Schedulable: true,
 		ID:       205,
 		Name:     "openai-oauth",
 		Platform: PlatformOpenAI,

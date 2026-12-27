@@ -42,7 +42,7 @@ func TestAPIKeyImagesStreamTerminalFailure(t *testing.T) {
 				svc.cfg.Gateway.ImageStreamDataIntervalTimeout = interval
 				parsed, err := svc.ParseOpenAIImagesRequest(c, body)
 				require.NoError(t, err)
-				account := &Account{ID: 7, Platform: PlatformOpenAI, Type: AccountTypeAPIKey,
+				account := &Account{Status: StatusActive, Schedulable: true, ID: 7, Platform: PlatformOpenAI, Type: AccountTypeAPIKey,
 					Credentials: map[string]any{"api_key": "mock-key"}}
 				result, err := svc.ForwardImages(context.Background(), c, account, body, parsed, "")
 				require.Error(t, err, "a failed stream must not enter the success/zero-cost usage path")

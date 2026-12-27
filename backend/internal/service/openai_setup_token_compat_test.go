@@ -80,6 +80,7 @@ func TestOpenAISetupTokenImagesUsesOAuthDirectPath(t *testing.T) {
 	}}
 	svc := &OpenAIGatewayService{cfg: &config.Config{}, httpUpstream: upstream}
 	account := &Account{
+		Status: StatusActive, Schedulable: true,
 		ID:          73,
 		Platform:    PlatformOpenAI,
 		Type:        AccountTypeSetupToken,

@@ -13,7 +13,7 @@ import (
 )
 
 func directImagesTestAccount() *Account {
-	return &Account{ID: 35, Platform: PlatformOpenAI, Type: AccountTypeOAuth,
+	return &Account{Status: StatusActive, Schedulable: true, ID: 35, Platform: PlatformOpenAI, Type: AccountTypeOAuth,
 		Credentials: map[string]any{"access_token": "test-token", "chatgpt_account_id": "test-account"}}
 }
 

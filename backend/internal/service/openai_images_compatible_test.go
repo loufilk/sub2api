@@ -101,7 +101,7 @@ func TestCompatibleImagesForwardGemini(t *testing.T) {
 			if kind == "channel_mapping" {
 				require.Equal(t, OpenAIImagesCapabilityAPIKey, parsed.RequiredCapabilityForModel(channelModel))
 			}
-			result, err := svc.ForwardImages(c.Request.Context(), c, &Account{ID: 1, Platform: PlatformOpenAI, Type: AccountTypeAPIKey, Credentials: credentials}, body, parsed, channelModel)
+			result, err := svc.ForwardImages(c.Request.Context(), c, &Account{Status: StatusActive, Schedulable: true, ID: 1, Platform: PlatformOpenAI, Type: AccountTypeAPIKey, Credentials: credentials}, body, parsed, channelModel)
 			require.NoError(t, err)
 			require.Equal(t, 1, result.ImageCount)
 			require.Equal(t, model, result.UpstreamModel)

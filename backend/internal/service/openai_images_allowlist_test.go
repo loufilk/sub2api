@@ -40,7 +40,7 @@ func (r *imageAuthorizationRepo) ListByPlatform(_ context.Context, _ string) ([]
 }
 
 func extraImageTestAccount() Account {
-	return Account{ID: 12, Platform: PlatformOpenAI, Type: AccountTypeAPIKey, Status: StatusActive, GroupIDs: []int64{7},
+	return Account{Schedulable: true, ID: 12, Platform: PlatformOpenAI, Type: AccountTypeAPIKey, Status: StatusActive, GroupIDs: []int64{7},
 		Extra:       map[string]any{ExtraImageModelPrefixesKey: []any{"nai-diffusion-"}},
 		Credentials: map[string]any{"api_key": "test-key", "base_url": "https://images.example/v1"}}
 }
