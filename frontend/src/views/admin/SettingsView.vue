@@ -9944,6 +9944,10 @@
         </div>
         <!-- /Tab: Email -->
 
+        <KeepAlive>
+          <ImageFallbackSettings v-if="activeTab === 'image-fallback'" id="settings-section-image-fallback" tabindex="-1" class="scroll-mt-44" />
+        </KeepAlive>
+
         <!-- Tab: Backup -->
         <div v-show="activeTab === 'backup'">
           <BackupSettings />
@@ -9956,7 +9960,7 @@
         </div>
 
         <!-- Save dock — sticky so long tabs never require scrolling to the end -->
-        <div v-show="activeTab !== 'backup' && activeTab !== 'appearance'" class="settings-save-dock">
+        <div v-show="activeTab !== 'backup' && activeTab !== 'appearance' && activeTab !== 'image-fallback'" class="settings-save-dock">
           <NewFeatureBadge :notice-id="NEW_FEATURE_NOTICES.settingsSaveDock" :user-id="authStore.user?.id" />
           <button
             type="submit"
@@ -10106,6 +10110,7 @@ import Toggle from "@/components/common/Toggle.vue";
 import ProxySelector from "@/components/common/ProxySelector.vue";
 import ImageUpload from "@/components/common/ImageUpload.vue";
 import BackupSettings from "@/views/admin/BackupView.vue";
+import ImageFallbackSettings from "@/components/settings/ImageFallbackSettings.vue";
 import ServerlessSettings from "@/components/settings/ServerlessSettings.vue";
 import ThemeCustomizer from "@/components/admin/theme/ThemeCustomizer.vue";
 import EmailTemplateEditor from "@/views/admin/settings/EmailTemplateEditor.vue";
@@ -10188,6 +10193,7 @@ const settingsTabs = [
   { key: "security" as SettingsTab, icon: "shield" as const },
   { key: "users" as SettingsTab, icon: "user" as const },
   { key: "gateway" as SettingsTab, icon: "server" as const },
+  { key: "image-fallback" as SettingsTab, icon: "swap" as const },
   { key: "payment" as SettingsTab, icon: "creditCard" as const },
   { key: "email" as SettingsTab, icon: "mail" as const },
   { key: "backup" as SettingsTab, icon: "database" as const },
@@ -12565,6 +12571,7 @@ const siteBillingModeHint = computed(() =>
 );
 
 async function saveSettings() {
+  if (activeTab.value === 'image-fallback') return;
   saving.value = true;
   try {
     const balanceMergeUserIDs = parseBalanceMergeUserIDs(balanceMergeUserIDsText.value);
@@ -14794,7 +14801,7 @@ h2[id^="settings-section-"]:target {
   }
 
   .settings-tab {
-    @apply min-w-0 flex-1 basis-0 overflow-hidden px-1.5 text-[13px];
+    @apply min-w-max flex-auto px-1.5 text-[13px];
   }
 }
 

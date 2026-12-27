@@ -21,7 +21,7 @@ import (
 	"github.com/tidwall/gjson"
 )
 
-type http400ImageProbe struct {
+type fallbackImageProbe struct {
 	service.HTTPUpstream
 	t                    *testing.T
 	status, targetStatus int
@@ -29,7 +29,7 @@ type http400ImageProbe struct {
 	models               []string
 }
 
-func (p *http400ImageProbe) Do(r *http.Request, _ string, id int64, _ int) (*http.Response, error) {
+func (p *fallbackImageProbe) Do(r *http.Request, _ string, id int64, _ int) (*http.Response, error) {
 	p.calls = append(p.calls, id)
 	var model string
 	if strings.HasPrefix(r.Header.Get("Content-Type"), "multipart/") {
@@ -66,7 +66,7 @@ func (p *http400ImageProbe) Do(r *http.Request, _ string, id int64, _ int) (*htt
 	return &http.Response{StatusCode: status, Header: http.Header{"Content-Type": []string{"application/json"}, "X-Request-Id": []string{"test-id"}}, Body: io.NopCloser(strings.NewReader(answer))}, nil
 }
 
-func TestImageHTTP400Fallback(t *testing.T) {
+func TestImageHTTPFallback(t *testing.T) {
 	gin.SetMode(gin.TestMode)
 	for _, tc := range []struct {
 		name, source             string
@@ -79,6 +79,11 @@ func TestImageHTTP400Fallback(t *testing.T) {
 		{"older-flare", "gpt-image-2.5-flare", 400, 200, 200, false, []int64{1, 2}},
 		{"older-sunburst", "gpt-image-2.5-sunburst", 400, 200, 200, true, []int64{1, 2}},
 		{"normal", "gpt-image-2.6-flare", 200, 200, 200, false, []int64{1}},
+		{"upstream-429", "gpt-image-2.6-flare", 429, 200, 200, true, []int64{1, 2}},
+		{"upstream-502", "gpt-image-2.6-sunburst", 502, 200, 200, false, []int64{1, 2}},
+		{"upstream-503", "gpt-image-2.5-flare", 503, 200, 200, false, []int64{1, 2}},
+		{"disabled-400", "gpt-image-2.6-flare", 400, 200, 400, true, []int64{1}},
+		{"target-rejection", "gpt-image-2.6-sunburst", 502, 400, 400, true, []int64{1, 2}},
 		{"second-error", "gpt-image-2.6-sunburst", 400, 400, 400, false, []int64{1, 2}},
 		{"group-off", "gpt-image-2.6-flare", 400, 200, 400, false, []int64{1}},
 		{"no-config", "gpt-image-2.6-flare", 400, 200, 400, false, []int64{1}},
@@ -93,9 +98,15 @@ func TestImageHTTP400Fallback(t *testing.T) {
 			group := int64(6)
 			dst := tc.source + "-超分"
 			cfg := &config.Config{RunMode: config.RunModeSimple}
-			rule := &config.ImageHTTP400Fallback{GroupID: group, AccountID: 2, BaseURL: "https://flow.example/v1", Routes: []config.ImageHTTP400Route{{From: tc.source, To: dst}}}
+			rule := &config.ImageHTTPFallback{GroupID: group, AccountID: 2, BaseURL: "https://flow.example/v1", Routes: []config.ImageHTTPRoute{{From: tc.source, To: dst}}}
+			if tc.name != "flare" {
+				rule.StatusCodes = []int{400, 429, 502, 503}
+			}
+			if tc.name == "disabled-400" {
+				rule.StatusCodes = []int{429, 502, 503}
+			}
 			if tc.name != "no-config" {
-				cfg.Gateway.ImageHTTP400Fallback = rule
+				cfg.Gateway.ImageHTTPFallback = rule
 			}
 			if tc.name == "group-off" {
 				rule.GroupID = 7
@@ -111,7 +122,7 @@ func TestImageHTTP400Fallback(t *testing.T) {
 				acct = acct[:1]
 			}
 			repo := openAIImagesFailoverAccountRepo{accounts: acct}
-			u := &http400ImageProbe{t: t, status: tc.status, targetStatus: tc.target}
+			u := &fallbackImageProbe{t: t, status: tc.status, targetStatus: tc.target}
 			deferred := service.NewDeferredService(repo, nil, time.Minute)
 			gateway := service.NewOpenAIGatewayService(repo, nil, nil, nil, nil, nil, nil, nil, cfg, nil, nil, service.NewBillingService(cfg, nil), nil, nil, u, deferred, nil, nil, nil, nil, nil, nil, nil)
 			billing := service.NewBillingCacheService(nil, nil, nil, nil, nil, nil, cfg, nil)
@@ -158,7 +169,7 @@ func TestImageHTTP400Fallback(t *testing.T) {
 				require.NotContains(t, rec.Body.String(), "source_mismatch")
 				require.Contains(t, rec.Body.String(), "aW1hZ2U=")
 			}
-			if tc.name == "second-error" {
+			if tc.name == "second-error" || tc.name == "target-rejection" {
 				require.Contains(t, rec.Body.String(), "second_rejected")
 			}
 		})

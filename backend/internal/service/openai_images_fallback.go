@@ -11,19 +11,19 @@ import (
 
 // Only the Images handler owns both account selection and the single billing
 // settlement. Standalone ForwardImages callers retain their terminal response.
-type image400PolicyKey struct{}
-type image400CandidateKey struct{}
-type image400TargetKey struct{}
-type image400Plan struct {
+type imageFallbackPolicyKey struct{}
+type imageFallbackCandidateKey struct{}
+type imageFallbackTargetKey struct{}
+type imageFallbackPlan struct {
 	from, to, baseURL string
 	accountID         int64
 }
 
-func (s *OpenAIGatewayService) WithImage400Policy(ctx context.Context, key *APIKey, model string) context.Context {
+func (s *OpenAIGatewayService) WithImageFallbackPolicy(ctx context.Context, key *APIKey, model string) context.Context {
 	if s == nil || s.cfg == nil || key == nil || key.GroupID == nil || key.Group == nil {
 		return ctx
 	}
-	cfg := s.cfg.Gateway.ImageHTTP400Fallback
+	cfg := s.cfg.Gateway.ImageFallbackConfig()
 	if cfg == nil || cfg.GroupID <= 0 || *key.GroupID != cfg.GroupID || key.Group.ID != cfg.GroupID ||
 		key.Group.Platform != PlatformOpenAI || !key.Group.AllowImageGeneration || cfg.AccountID <= 0 ||
 		strings.TrimSpace(cfg.BaseURL) == "" || !apiKeyAllowsAccountID(ctx, cfg.AccountID) ||
@@ -41,51 +41,51 @@ func (s *OpenAIGatewayService) WithImage400Policy(ctx context.Context, key *APIK
 		if mapped := key.ModelMapping[r.To]; mapped != "" && mapped != r.To {
 			return ctx
 		}
-		return context.WithValue(ctx, image400PolicyKey{}, &image400Plan{from: r.From, to: r.To, accountID: cfg.AccountID, baseURL: strings.TrimRight(cfg.BaseURL, "/")})
+		return context.WithValue(ctx, imageFallbackPolicyKey{}, &imageFallbackPlan{from: r.From, to: r.To, accountID: cfg.AccountID, baseURL: strings.TrimRight(cfg.BaseURL, "/")})
 	}
 	return ctx
 }
 
-// ImageHTTP400Retry is returned before the rejected attempt sends any body to
+// ImageFallbackRetry is returned before the rejected attempt sends any body to
 // the client. Unwrap preserves the upstream error for auditing.
-type ImageHTTP400Retry struct {
-	plan     *image400Plan
+type ImageFallbackRetry struct {
+	plan     *imageFallbackPlan
 	Original *OpenAIImagesUpstreamError
 }
 
-func (r *ImageHTTP400Retry) Error() string    { return r.Original.Error() }
-func (r *ImageHTTP400Retry) Unwrap() error    { return r.Original }
-func (r *ImageHTTP400Retry) Model() string    { return r.plan.to }
-func (r *ImageHTTP400Retry) AccountID() int64 { return r.plan.accountID }
-func (r *ImageHTTP400Retry) WriteOriginal(c *gin.Context) {
+func (r *ImageFallbackRetry) Error() string    { return r.Original.Error() }
+func (r *ImageFallbackRetry) Unwrap() error    { return r.Original }
+func (r *ImageFallbackRetry) Model() string    { return r.plan.to }
+func (r *ImageFallbackRetry) AccountID() int64 { return r.plan.accountID }
+func (r *ImageFallbackRetry) WriteOriginal(c *gin.Context) {
 	writeOpenAIImagesUpstreamErrorResponse(c, r.Original)
 }
 
-func (r *ImageHTTP400Retry) ForTarget(ctx context.Context) context.Context {
-	// Narrow the original account scope, which was checked by WithImage400Policy.
+func (r *ImageFallbackRetry) ForTarget(ctx context.Context) context.Context {
+	// Narrow the original account scope, which was checked by WithImageFallbackPolicy.
 	ctx = context.WithValue(ctx, apiKeyAccountConstraintKey{}, []int64{r.plan.accountID})
-	return context.WithValue(ctx, image400TargetKey{}, r.plan)
+	return context.WithValue(ctx, imageFallbackTargetKey{}, r.plan)
 }
-func (p *image400Plan) matches(a *Account, model string) bool {
+func (p *imageFallbackPlan) matches(a *Account, model string) bool {
 	return a != nil && a.ID == p.accountID && a.Platform == PlatformOpenAI && a.Type == AccountTypeAPIKey &&
 		strings.TrimRight(a.GetOpenAIBaseURL(), "/") == p.baseURL && model == p.to && a.GetMappedModel(model) == model
 }
-func (r *ImageHTTP400Retry) Matches(a *Account) bool { return r.plan.matches(a, r.plan.to) }
+func (r *ImageFallbackRetry) Matches(a *Account) bool { return r.plan.matches(a, r.plan.to) }
 
-// This path only inspects an actual HTTP response from Codex. A local 400,
+// This path only inspects an actual HTTP response from Codex. Local errors,
 // an error event in a 200 stream or a rejection by the API-key supplier
 // cannot trigger a switch.
-func (s *OpenAIGatewayService) image400Candidate(ctx context.Context, c *gin.Context, account *Account, model string, resp *http.Response, body []byte) *image400Plan {
-	if resp.StatusCode != http.StatusBadRequest || account == nil || !account.IsOpenAIOAuthLike() ||
+func (s *OpenAIGatewayService) imageFallbackCandidate(ctx context.Context, c *gin.Context, account *Account, model string, resp *http.Response, body []byte) *imageFallbackPlan {
+	if !imageFallbackStatus(resp.StatusCode) || account == nil || !account.IsOpenAIOAuthLike() ||
 		c == nil || c.Request == nil || c.Request.Context().Err() != nil ||
-		ctx.Value(image400TargetKey{}) != nil || OpenAIImagesJSONKeepaliveAdjustedWrittenSize(c) >= 0 {
+		ctx.Value(imageFallbackTargetKey{}) != nil || OpenAIImagesJSONKeepaliveAdjustedWrittenSize(c) >= 0 {
 		return nil
 	}
-	p, _ := ctx.Value(image400PolicyKey{}).(*image400Plan)
+	p, _ := ctx.Value(imageFallbackPolicyKey{}).(*imageFallbackPlan)
 	if p == nil || p.from != model || account.ID == p.accountID || !apiKeyAllowsAccountID(ctx, p.accountID) {
 		return nil
 	}
-	if isOpenAIUpstreamSessionBlocked(body) {
+	if !s.imageFallbackEnabled(ctx, model, resp.StatusCode) || isOpenAIUpstreamSessionBlocked(body) {
 		return nil
 	}
 	if hit, _, _ := detectOpenAICyberPolicy(body); hit {

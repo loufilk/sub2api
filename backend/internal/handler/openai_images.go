@@ -192,9 +192,9 @@ func (h *OpenAIGatewayHandler) Images(c *gin.Context) {
 	requestCtx := service.WithOpenAIImagesEndpoint(service.WithOpenAIImageGenerationIntent(c.Request.Context()))
 	requestCtx = parsed.WithModelAuthorization(requestCtx, channelMapping.MappedModel)
 	requestCtx = service.WithImageBillingModel(requestCtx, clientRequestedUsageFields(c, channelMapping, requestModel, ""))
-	requestCtx = h.gatewayService.WithImage400Policy(requestCtx, apiKey, routingModel)
-	var imageRetry *service.ImageHTTP400Retry
-	respondOriginal := func(r *service.ImageHTTP400Retry) {
+	requestCtx = h.gatewayService.WithImageFallbackPolicy(requestCtx, apiKey, routingModel)
+	var imageRetry *service.ImageFallbackRetry
+	respondOriginal := func(r *service.ImageFallbackRetry) {
 		original := r.Original
 		if billingResponse != nil {
 			billingResponse.writeErrorResponse(original.StatusCode, original.ErrorType, original.Code, original.Message)
@@ -385,9 +385,9 @@ func (h *OpenAIGatewayHandler) Images(c *gin.Context) {
 					h.recordOpenAIImagesSafetyRefusal(c, apiKey, account, clientRequestModel, parsed.Prompt, imageUpstreamErr)
 				}
 			}
-			var retry *service.ImageHTTP400Retry
+			var retry *service.ImageFallbackRetry
 			if errors.As(err, &retry) {
-				h.gatewayService.ReportOpenAIAccountScheduleResult(account, openAIAccountScheduleModel(c, account, requestModel, false, result), true, nil, err)
+				h.gatewayService.ReportOpenAIAccountScheduleResult(account, openAIAccountScheduleModel(c, account, requestModel, false, result), retry.Original.StatusCode == http.StatusBadRequest, nil, err)
 				if imageRetry != nil || result != nil || failoverClientGone(c) ||
 					service.OpenAIImagesJSONKeepaliveAdjustedWrittenSize(c) != writerSizeBeforeForward {
 					stopJSONKeepalive()
@@ -404,7 +404,7 @@ func (h *OpenAIGatewayHandler) Images(c *gin.Context) {
 				requestCtx = retry.ForTarget(requestCtx)
 				requestCtx = service.WithImageBillingModel(requestCtx, clientRequestedUsageFields(c, channelMapping, requestModel, ""))
 				h.gatewayService.RecordOpenAIAccountSwitch()
-				reqLog.Info("openai.images.http400_fallback", zap.Int64("source_id", account.ID), zap.Int64("target_id", retry.AccountID()), zap.String("target_model", routingModel))
+				reqLog.Info("openai.images.http_fallback", zap.Int("upstream_status", retry.Original.StatusCode), zap.Int64("source_id", account.ID), zap.Int64("target_id", retry.AccountID()), zap.String("target_model", routingModel))
 				continue
 			}
 			if result != nil && result.ImageCount > 0 {

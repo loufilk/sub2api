@@ -1597,6 +1597,34 @@ export async function updateStreamTimeoutSettings(
 
 // ==================== OpenAI Response Header Timeout ====================
 
+export type ImageFallbackCode = 400 | 429 | 502 | 503;
+
+export interface ImageFallbackSwitches {
+  group_id: number;
+  account_id: number;
+  enabled: boolean;
+  status_codes: ImageFallbackCode[];
+  models: string[];
+}
+
+export interface ImageFallbackSettings extends ImageFallbackSwitches {
+  configured: boolean;
+  host: string;
+  routes: Array<{ from: string; to: string }>;
+}
+
+export async function getImageFallbackSettings(): Promise<ImageFallbackSettings> {
+  const { data } = await apiClient.get<ImageFallbackSettings>("/admin/settings/image-fallback");
+  return data;
+}
+
+export async function updateImageFallbackSettings(
+  settings: ImageFallbackSwitches,
+): Promise<ImageFallbackSettings> {
+  const { data } = await apiClient.put<ImageFallbackSettings>("/admin/settings/image-fallback", settings);
+  return data;
+}
+
 export interface OpenAIResponseHeaderTimeoutSettings {
   enabled: boolean;
   seconds: number;
@@ -1834,6 +1862,8 @@ export const settingsAPI = {
   updatePanelRateLimitSettings,
   getStreamTimeoutSettings,
   updateStreamTimeoutSettings,
+  getImageFallbackSettings,
+  updateImageFallbackSettings,
   getOpenAIResponseHeaderTimeoutSettings,
   updateOpenAIResponseHeaderTimeoutSettings,
   getAccountPerformanceSettings,

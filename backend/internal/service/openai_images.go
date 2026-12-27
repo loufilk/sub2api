@@ -790,7 +790,7 @@ func (s *OpenAIGatewayService) ForwardImages(
 	}
 	account = latest
 	// Recheck the supplier binding after fresh account admission, before any send.
-	if target, _ := ctx.Value(image400TargetKey{}).(*image400Plan); target != nil && !target.matches(account, requestModel) {
+	if target, _ := ctx.Value(imageFallbackTargetKey{}).(*imageFallbackPlan); target != nil && !target.matches(account, requestModel) {
 		return nil, denyOpenAITurn("image_fallback_binding_changed")
 	}
 	if err := CheckUpstreamModeration(ctx, c, account); err != nil {

@@ -1,11 +1,14 @@
 import ipRisk from './ipRisk'
+import imageFallback from './imageFallback'
 
 export default {
     settings: {
       ipRisk,
+      imageFallback,
       title: 'System Settings',
       description: 'Manage registration, email verification, default values, and SMTP settings',
       tabs: {
+        'image-fallback': 'Image fallback',
         general: 'General',
         appearance: 'Appearance',
         agreement: 'Agreement',

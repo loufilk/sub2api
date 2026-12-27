@@ -1371,18 +1371,27 @@ type UpstreamRequestCompressionRule struct {
 	Encoding string `mapstructure:"encoding"`
 }
 
-// ImageHTTP400Fallback is opt-in. A pair of exact model IDs is required for
+// ImageHTTPFallback is opt-in. A pair of exact model IDs is required for
 // each route, so adding a new model cannot implicitly move it to a supplier.
-type ImageHTTP400Fallback struct {
-	GroupID   int64               `mapstructure:"group_id"`
-	AccountID int64               `mapstructure:"account_id"`
-	BaseURL   string              `mapstructure:"base_url"`
-	Routes    []ImageHTTP400Route `mapstructure:"routes"`
+type ImageHTTPFallback struct {
+	GroupID     int64            `mapstructure:"group_id"`
+	AccountID   int64            `mapstructure:"account_id"`
+	BaseURL     string           `mapstructure:"base_url"`
+	StatusCodes []int            `mapstructure:"status_codes"`
+	Routes      []ImageHTTPRoute `mapstructure:"routes"`
 }
 
-type ImageHTTP400Route struct {
-	From string `mapstructure:"from"`
-	To   string `mapstructure:"to"`
+type ImageHTTPRoute struct {
+	From string `mapstructure:"from" json:"from"`
+	To   string `mapstructure:"to" json:"to"`
+}
+
+// ImageFallbackConfig preserves the original opt-in, 400-only deployments.
+func (g *GatewayConfig) ImageFallbackConfig() *ImageHTTPFallback {
+	if g.ImageHTTPFallback != nil {
+		return g.ImageHTTPFallback
+	}
+	return g.LegacyImageHTTP400Fallback
 }
 
 type GatewayConfig struct {
@@ -1506,8 +1515,9 @@ type GatewayConfig struct {
 	// OpenAIProxyStreamCircuit: Responses SSE 代理断流熔断策略。
 	OpenAIProxyStreamCircuit GatewayOpenAIProxyStreamCircuitConfig `mapstructure:"openai_proxy_stream_circuit"`
 	// ImageConcurrency: 图片生成独立并发限制配置（默认关闭）
-	ImageConcurrency     ImageConcurrencyConfig `mapstructure:"image_concurrency"`
-	ImageHTTP400Fallback *ImageHTTP400Fallback  `mapstructure:"image_http_400_fallback"`
+	ImageConcurrency           ImageConcurrencyConfig `mapstructure:"image_concurrency"`
+	ImageHTTPFallback          *ImageHTTPFallback     `mapstructure:"image_http_fallback"`
+	LegacyImageHTTP400Fallback *ImageHTTPFallback     `mapstructure:"image_http_400_fallback"`
 	// APIKeyQueue: Key 级并发等待队列的全局策略（仅环境变量/配置文件，无数据库字段）
 	APIKeyQueue APIKeyQueueConfig `mapstructure:"api_key_queue"`
 

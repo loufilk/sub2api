@@ -1007,7 +1007,11 @@ func (s *OpenAIGatewayService) handleOpenAIImagesErrorResponse(
 
 	// Keep passthrough directives and account error policy above authoritative.
 	// Leave the client response uncommitted for the handler's one alternate attempt.
-	if plan, _ := ctx.Value(image400CandidateKey{}).(*image400Plan); plan != nil && resp.StatusCode == http.StatusBadRequest {
+	if plan, _ := ctx.Value(imageFallbackCandidateKey{}).(*imageFallbackPlan); plan != nil && imageFallbackStatus(resp.StatusCode) {
+		// Preserve the original supplier's quota/cooldown and account-health accounting.
+		if resp.StatusCode != http.StatusBadRequest {
+			s.handleFailoverSideEffects(ctx, resp, account, body, plan.from)
+		}
 		original := openAIImagesUpstreamErrorFromHTTP(resp.StatusCode, resp.Header, body)
 		appendOpsUpstreamError(c, OpsUpstreamErrorEvent{
 			ProxyID: opsUpstreamProxyID(account), ProxyName: opsUpstreamProxyName(account),
@@ -1015,7 +1019,7 @@ func (s *OpenAIGatewayService) handleOpenAIImagesErrorResponse(
 			UpstreamStatusCode: resp.StatusCode, UpstreamRequestID: original.UpstreamRequestID,
 			Kind: "failover", Message: upstreamMsg, Detail: upstreamDetail,
 		})
-		return nil, &ImageHTTP400Retry{plan: plan, Original: original}
+		return nil, &ImageFallbackRetry{plan: plan, Original: original}
 	}
 	// 主控不可用不代表图片模型配额耗尽，直接透传，避免误冷却整个图片账号池。
 	if account.IsOpenAIOAuthLike() && isOpenAIImagesMainModelError(resp.StatusCode, body) {
@@ -1974,9 +1978,9 @@ func (s *OpenAIGatewayService) forwardOpenAIImagesOAuth(
 		}
 		upstreamMsg := strings.TrimSpace(extractUpstreamErrorMessage(respBody))
 		upstreamMsg = sanitizeUpstreamErrorMessage(upstreamMsg)
-		if direct && resp.StatusCode == http.StatusBadRequest {
-			if plan := s.image400Candidate(ctx, c, account, upstreamModel, resp, respBody); plan != nil {
-				return s.handleOpenAIImagesErrorResponse(context.WithValue(ctx, image400CandidateKey{}, plan), resp, c, account, upstreamModel)
+		if direct && imageFallbackStatus(resp.StatusCode) {
+			if plan := s.imageFallbackCandidate(ctx, c, account, upstreamModel, resp, respBody); plan != nil {
+				return s.handleOpenAIImagesErrorResponse(context.WithValue(ctx, imageFallbackCandidateKey{}, plan), resp, c, account, upstreamModel)
 			}
 		}
 		if s.shouldFailoverOpenAIUpstreamResponse(account, resp.StatusCode, upstreamMsg, respBody) {

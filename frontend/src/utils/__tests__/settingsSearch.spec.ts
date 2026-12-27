@@ -63,6 +63,16 @@ describe('settings feature search', () => {
     }
   })
 
+  it('links to the dedicated image fallback panel for status codes and translated terms', () => {
+    for (const [locale, messages, query] of [['zh', zh, '生图'], ['en', en, '502']] as const) {
+      const entries = buildFeatureSearchEntries(withSettingsSearch([
+        { path: '/admin/settings', label: 'Settings' }
+      ], key => translate(messages, key), locale))
+      expect(searchFeatures(entries, query).some(item => item.path === '/admin/settings?tab=image-fallback#settings-section-image-fallback')).toBe(true)
+    }
+    expect(settingsLocation('general', '#settings-section-image-fallback').tab).toBe('image-fallback')
+  })
+
   it('keeps every indexed heading in its actual settings tab with a unique anchor', () => {
     const root = parse(source).descriptor.template!.ast!
     type Node = typeof root.children[number]

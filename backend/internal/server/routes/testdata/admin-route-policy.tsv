@@ -691,6 +691,8 @@ GET	/api/v1/admin/settings/email-templates	read	admin	none	false	true	-
 GET	/api/v1/admin/settings/email-templates/:event/:locale	read	admin	none	false	true	-
 PUT	/api/v1/admin/settings/email-templates/:event/:locale	write	admin	none	false	true	-
 POST	/api/v1/admin/settings/email-templates/:event/:locale/restore-official	write	admin	none	false	true	-
+GET	/api/v1/admin/settings/image-fallback	read	admin	none	false	true	-
+PUT	/api/v1/admin/settings/image-fallback	write	admin	none	false	true	-
 GET	/api/v1/admin/settings/ip-audit	read	admin	none	false	true	-
 POST	/api/v1/admin/settings/ip-audit/release	write	admin	none	false	true	-
 GET	/api/v1/admin/settings/ip-risk	read	admin	none	false	true	-

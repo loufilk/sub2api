@@ -1,11 +1,14 @@
 import ipRisk from './ipRisk'
+import imageFallback from './imageFallback'
 
 export default {
     settings: {
       ipRisk,
+      imageFallback,
       title: '系统设置',
       description: '管理注册、邮箱验证、默认值和 SMTP 设置',
       tabs: {
+        'image-fallback': '生图转接',
         general: '通用设置',
         appearance: '外观',
         agreement: '登录条款',
