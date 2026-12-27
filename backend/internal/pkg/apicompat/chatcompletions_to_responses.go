@@ -697,6 +697,7 @@ func convertChatContentPartsToResponsesWithCacheControl(parts []ChatContentPart,
 					PromptCacheBreakpoint: p.PromptCacheBreakpoint,
 					Type:                  "input_image",
 					ImageURL:              p.ImageURL.URL,
+					Detail:                p.ImageURL.Detail,
 				})
 			}
 		case "file":

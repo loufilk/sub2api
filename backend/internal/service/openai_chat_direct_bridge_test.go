@@ -296,6 +296,34 @@ func TestDirectChatInputLast(t *testing.T) {
 	}
 }
 
+func TestDirectChatKeepsFrameDetails(t *testing.T) {
+	// Repeated images in one turn can have different detail settings.
+	// In particular, a frame without a setting must not inherit its neighbor's.
+	const frames = 41
+	details := []string{"high", "", "low", "auto"}
+	parts := []apicompat.ChatContentPart{{Type: "text", Text: "Describe the frames in order."}}
+	for i := range frames {
+		parts = append(parts, apicompat.ChatContentPart{Type: "image_url", ImageURL: &apicompat.ChatImageURL{
+			URL: fmt.Sprintf("https://img.invalid/frame-%d.jpeg", i), Detail: details[i%len(details)],
+		}})
+	}
+	content, err := json.Marshal(parts)
+	require.NoError(t, err)
+	messages := []apicompat.ChatMessage{{Role: "user", Content: content}}
+	body, err := marshalDirectChatMessages([]byte(`{"model":"gpt-6.3-astra"}`), messages, false, true)
+	require.NoError(t, err)
+	require.True(t, json.Valid(body))
+	got := gjson.GetBytes(body, "input.0.content").Array()
+	require.Len(t, got, frames+1)
+	for i, frame := range got[1:] {
+		require.Equal(t, "input_image", frame.Get("type").Str)
+		require.Equal(t, parts[i+1].ImageURL.URL, frame.Get("image_url").Str)
+		want := details[i%len(details)]
+		require.Equal(t, want != "", frame.Get("detail").Exists(), "frame %d", i)
+		require.Equal(t, want, frame.Get("detail").Str, "frame %d", i)
+	}
+}
+
 func TestDirectChatFusedInput(t *testing.T) {
 	for _, tc := range []struct {
 		content string
