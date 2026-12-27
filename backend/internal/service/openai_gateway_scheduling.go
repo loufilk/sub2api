@@ -64,21 +64,6 @@ func (s *OpenAIGatewayService) ExtractSessionID(c *gin.Context, body []byte) str
 	return explicitOpenAIRequestSessionID(c, body)
 }
 
-func explicitOpenAISessionID(c *gin.Context, body []byte) string {
-	if c == nil {
-		return ""
-	}
-
-	sessionID := explicitOpenAIHeaderSessionID(c)
-	if e := OpenAIRequestEnvelopeFromGin(c, body); sessionID == "" && e != nil && !e.hasResponse {
-		return e.PromptCacheKey
-	}
-	if sessionID == "" && len(body) > 0 {
-		sessionID = strings.TrimSpace(openAIRequestPayloadView(body).Get("prompt_cache_key").String())
-	}
-	return sessionID
-}
-
 // openAIRequestPayloadView unwraps Responses WebSocket event envelopes while
 // leaving ordinary HTTP objects untouched even when they contain a response
 // field for another purpose.
