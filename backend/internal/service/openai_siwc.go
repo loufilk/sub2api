@@ -299,34 +299,69 @@ func validateSIWCIdentity(account *Account, identity *openai.SIWCIdentity) error
 
 var siwcRefreshLocks sync.Map
 
-func lockSIWCRefresh(ctx context.Context, id int64, cache OpenAITokenCache) (func(), error) {
+// The local mutex also serializes waiters behind a refresh on another
+// replica. Only the lease owner may change credentials or release Redis.
+func lockSIWCRefresh(ctx context.Context, id int64, cache OpenAITokenCache) (unlock func(), owner bool, err error) {
 	actual, _ := siwcRefreshLocks.LoadOrStore(id, newContextMutex())
 	mu, ok := actual.(*contextMutex)
 	if !ok {
-		return nil, errors.New("SIWC refresh lock is unavailable")
+		return nil, false, errors.New("SIWC refresh lock is unavailable")
 	}
 	if err := mu.Lock(ctx); err != nil {
-		return nil, err
+		return nil, false, err
 	}
 	key := "openai:siwc:account:" + strconv.FormatInt(id, 10)
 	if cache != nil {
 		acquired, err := cache.AcquireRefreshLock(ctx, key, 60*time.Second)
-		if err != nil || !acquired {
+		if err != nil {
 			mu.Unlock()
-			return nil, errors.New("SIWC refresh is busy; retry later")
+			return nil, false, errors.New("SIWC refresh lock is unavailable")
+		}
+		if !acquired {
+			return mu.Unlock, false, nil
 		}
 		return func() {
 			defer mu.Unlock()
 			cleanup, cancel := context.WithTimeout(context.WithoutCancel(ctx), 2*time.Second)
 			defer cancel()
 			_ = cache.ReleaseRefreshLock(cleanup, key)
-		}, nil
+		}, true, nil
 	}
-	return mu.Unlock, nil
+	return mu.Unlock, true, nil
+}
+
+// Wait only for a committed rotation of the existing grant. Do not start
+// another exchange or a login when the other replica is still working.
+func (s *OpenAIOAuthReauthService) waitSIWCRotation(ctx context.Context, id int64, original string) error {
+	repo, err := s.siwcRepository()
+	if err != nil {
+		return err
+	}
+	ctx, cancel := context.WithTimeout(ctx, 8*time.Second)
+	defer cancel()
+	for delay := 100 * time.Millisecond; ; delay = min(2*delay, time.Second) {
+		if err := ctx.Err(); err != nil {
+			return err
+		}
+		saved, err := repo.GetSIWCCredentials(ctx, id)
+		if err != nil || saved == "" {
+			return errors.New("SIWC authorization is unavailable")
+		}
+		if saved != original {
+			return nil
+		}
+		timer := time.NewTimer(delay)
+		select {
+		case <-ctx.Done():
+			timer.Stop()
+			return ctx.Err()
+		case <-timer.C:
+		}
+	}
 }
 
 func (s *OpenAIOAuthReauthService) SIWCAccessToken(ctx context.Context, account *Account, cache OpenAITokenCache) (string, error) {
-	_, grant, err := s.readSIWCGrant(ctx, account.ID)
+	original, grant, err := s.readSIWCGrant(ctx, account.ID)
 	if err != nil {
 		return "", err
 	}
@@ -339,13 +374,19 @@ func (s *OpenAIOAuthReauthService) SIWCAccessToken(ctx context.Context, account 
 	if grant.ExpiresAt > time.Now().Add(openAITokenRefreshSkew).Unix() {
 		return grant.AccessToken, nil
 	}
-	unlock, err := lockSIWCRefresh(ctx, account.ID, cache)
+	refreshCtx, cancel := context.WithTimeout(ctx, 50*time.Second)
+	defer cancel()
+	unlock, owner, err := lockSIWCRefresh(refreshCtx, account.ID, cache)
 	if err != nil {
 		return "", err
 	}
 	defer unlock()
-	refreshCtx, cancel := context.WithTimeout(ctx, 50*time.Second)
-	defer cancel()
+	if !owner {
+		if err := s.waitSIWCRotation(refreshCtx, account.ID, original); err != nil {
+			return "", err
+		}
+	}
+	pinned := grant
 	previous, grant, err := s.readSIWCGrant(refreshCtx, account.ID)
 	if err != nil || grant == nil {
 		return "", errors.New("SIWC authorization is unavailable")
@@ -354,11 +395,18 @@ func (s *OpenAIOAuthReauthService) SIWCAccessToken(ctx context.Context, account 
 	if err != nil {
 		return "", err
 	}
+	if grant.Subject != pinned.Subject || grant.ClientID != pinned.ClientID || grant.HostID != pinned.HostID ||
+		grant.Workspace != pinned.Workspace || !strings.EqualFold(strings.TrimSpace(grant.Email), strings.TrimSpace(pinned.Email)) {
+		return "", errors.New("SIWC registration changed during renewal")
+	}
 	if err = validateSIWCGrant(fresh, grant); err != nil {
 		return "", err
 	}
 	if grant.ExpiresAt > time.Now().Add(openAITokenRefreshSkew).Unix() {
 		return grant.AccessToken, nil
+	}
+	if !owner {
+		return "", errors.New("SIWC renewal did not publish a usable grant")
 	}
 	client, ok := s.oauth.oauthClient.(openAISIWCTokenClient)
 	if !ok {
@@ -440,11 +488,14 @@ func (s *OpenAIOAuthReauthService) rejectSIWCAccessToken(ctx context.Context, ac
 	}
 	markCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 2*time.Second)
 	defer cancel()
-	unlock, err := lockSIWCRefresh(markCtx, account.ID, cache)
+	unlock, owner, err := lockSIWCRefresh(markCtx, account.ID, cache)
 	if err != nil {
 		return
 	}
 	defer unlock()
+	if !owner {
+		return
+	}
 	previous, grant, err := s.readSIWCGrant(markCtx, account.ID)
 	if err != nil || grant == nil || grant.AccessToken != token {
 		return

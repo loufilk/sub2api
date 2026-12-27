@@ -279,6 +279,8 @@ func TestSIWCAllHTTPEntryPointsReachDirectRouteWithIndependentToken(t *testing.T
 			raw, err := json.Marshal(grant)
 			require.NoError(t, err)
 			store.ciphertext = "encrypted:" + string(raw)
+			reader.account.Status = StatusActive
+			reader.account.Schedulable = true
 			reader.account.Extra = map[string]any{OpenAISIWCEnabledKey: true}
 			upstream := &httpUpstreamRecorder{err: errors.New("synthetic transport failure")}
 			gateway := openAIClientToolsTestService(upstream)

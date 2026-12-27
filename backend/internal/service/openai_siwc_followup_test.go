@@ -29,7 +29,7 @@ import (
 )
 
 func TestSIWCHeadersUseIsolatedSessionAndLocalClientIdentity(t *testing.T) {
-	account := &Account{Platform: PlatformOpenAI, Type: AccountTypeOAuth, Credentials: map[string]any{"chatgpt_account_id": "account-a"}}
+	account := &Account{ID: 42, Platform: PlatformOpenAI, Type: AccountTypeOAuth, Status: StatusActive, Schedulable: true, Credentials: map[string]any{"chatgpt_account_id": "account-a"}}
 	c, _ := gin.CreateTestContext(httptest.NewRecorder())
 	c.Request = httptest.NewRequest("POST", "/v1/responses", nil)
 	c.Set(codexAccountIdentitySourceContextKey, account)

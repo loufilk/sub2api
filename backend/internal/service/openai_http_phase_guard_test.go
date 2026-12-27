@@ -188,7 +188,7 @@ func TestSIWCEgressKeepsHTTPPhaseDeadlines(t *testing.T) {
 				svc := &OpenAIGatewayService{cfg: &config.Config{Gateway: tc.gateway}, httpUpstream: upstream}
 				req, err := http.NewRequestWithContext(svc.withOpenAIHTTPBudget(context.Background(), nil), http.MethodPost, "https://api.openai.com/v1/responses", strings.NewReader(`{"input":"hello"}`))
 				require.NoError(t, err)
-				account := &Account{ID: 1, Platform: PlatformOpenAI, Type: AccountTypeOAuth, Extra: map[string]any{OpenAISIWCEnabledKey: true}}
+				account := &Account{ID: 1, Platform: PlatformOpenAI, Type: AccountTypeOAuth, Status: StatusActive, Schedulable: true, Extra: map[string]any{OpenAISIWCEnabledKey: true}}
 				_, err = svc.doOpenAIUpstream(req, "", account)
 				var phaseErr *openAIHTTPPhaseTimeout
 				require.ErrorAs(t, err, &phaseErr)

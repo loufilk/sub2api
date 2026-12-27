@@ -39,6 +39,15 @@ uses the retained ID token as an account hint. Normal requests refresh expiring
 access tokens without password/TOTP login. A revoked refresh token or a policy
 challenge requires renewed authorization; no different billing path is selected.
 
+When a different replica is renewing the same authorized account, the waiting
+request checks for a committed update for up to eight seconds, subject to
+its own deadline and the overall refresh timeout. It rechecks the account,
+workspace, subscriber, host, issued client, permission and expiry before use.
+Waiting never initiates a second token exchange, releases the other replica's
+lease, replays a model request or starts a password login. A missing grant,
+identity change, unavailable shared store or timeout stops the request.
+This handoff does not grant initial consent or change the account protocol.
+
 SIWC access-token authentication metadata is opaque. It does not expose the
 Codex `chatgpt_account_id` / `chatgpt_user_id` fields and is not decoded to prove
 identity. The token client verifies the ID-token signature, issuer, issued-client
