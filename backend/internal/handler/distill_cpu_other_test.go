@@ -1,4 +1,4 @@
-//go:build unit && !linux
+//go:build unit && !linux && !windows
 
 package handler
 
