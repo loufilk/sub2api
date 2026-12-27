@@ -58,12 +58,9 @@ func applyCodexRequestCompression(req *http.Request, account *Account) error {
 		return nil
 	}
 
-	bodyReader, err := req.GetBody()
-	if err != nil {
-		return fmt.Errorf("read codex request body for compression: %w", err)
-	}
-	body, err := io.ReadAll(bodyReader)
-	_ = bodyReader.Close()
+	// Borrow immutable payloads produced by the gateway. A transport that
+	// replaces GetBody still supplies the authoritative bytes.
+	body, err := readOpenAIWireBody(req.GetBody)
 	if err != nil {
 		return fmt.Errorf("read codex request body for compression: %w", err)
 	}
@@ -75,15 +72,19 @@ func applyCodexRequestCompression(req *http.Request, account *Account) error {
 	if err != nil {
 		return fmt.Errorf("create zstd encoder: %w", err)
 	}
-	compressed := encoder.EncodeAll(body, make([]byte, 0, len(body)/4))
+	// Leave room for incompressible inline assets without repeatedly growing
+	// and copying the compressed buffer. Retain just the output on highly
+	// compressible inputs where the reservation would outlive this call.
+	compressed := encoder.EncodeAll(body, make([]byte, 0, len(body)))
+	if cap(compressed) > 256<<10 && len(compressed) < cap(compressed)/4 {
+		compressed = bytes.Clone(compressed)
+	}
 
 	if req.Body != nil {
 		_ = req.Body.Close()
 	}
 	req.Body = io.NopCloser(bytes.NewReader(compressed))
-	req.GetBody = func() (io.ReadCloser, error) {
-		return io.NopCloser(bytes.NewReader(compressed)), nil
-	}
+	req.GetBody = openAIWireGetBody(compressed)
 	req.ContentLength = int64(len(compressed))
 	req.Header.Del("Content-Length")
 	req.Header.Set("Content-Encoding", codexRequestContentEncoding)

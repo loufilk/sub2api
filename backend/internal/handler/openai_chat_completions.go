@@ -72,7 +72,11 @@ func (h *OpenAIGatewayHandler) ChatCompletions(c *gin.Context) {
 		return
 	}
 
-	env, validJSON := service.ParseOpenAIRequestEnvelope(body)
+	env := service.OpenAIRequestEnvelopeFromGin(c, body)
+	validJSON := env != nil && env.IndexedChat()
+	if !validJSON {
+		env, validJSON = service.ParseOpenAIRequestEnvelope(body)
+	}
 	if !validJSON {
 		logRequestBodyParseFailure(reqLog, body, nil)
 		h.errorResponse(c, http.StatusBadRequest, "invalid_request_error", "Failed to parse request body")

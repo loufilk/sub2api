@@ -5,8 +5,9 @@ package apicompat
 import (
 	"bytes"
 	"encoding/json"
-	"github.com/stretchr/testify/require"
 	"testing"
+
+	"github.com/stretchr/testify/require"
 )
 
 // Reference conversion retains the previous typed item list and a single
@@ -67,6 +68,9 @@ func TestChatWireMatchesTypedMixedHistory(t *testing.T) {
 }
 
 func FuzzPlainChatMessageEquivalent(f *testing.F) {
+	f.Add(`[{"type":"image_url","image_url":{"url":"data:image/png;base64,AAAA","detail":"high"}},{"type":"text","text":"a"}]`)
+	f.Add(`[{"image_url":{"detail":"auto","url":"https://img.invalid/a?x=1&y=2"},"type":"image_url"}]`)
+	f.Add(`[{"type":"image_url","image_url":{"url":"data:image/jpeg;base64,"}}]`)
 	for _, s := range []string{"\"hello\"", "\"\\u003c\"", "\"&\"", "[ {\"type\":\"text\", \"text\":\"a\"}, {\"text\":\"\\\\b\",\"type\":\"text\"} ]", "[]", "[null]", "\"a\\n汉字\"", "\"x\\uD867\\uDE3D\"", "[{\"type\":\"text\",\"text\":\"a\",\"text\":\"b\"}]"} {
 		f.Add(s)
 	}

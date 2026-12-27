@@ -8,6 +8,8 @@ import (
 	"slices"
 	"unicode"
 	"unsafe"
+
+	"github.com/Wei-Shaw/sub2api/internal/pkg/jsonspan"
 )
 
 const (
@@ -64,7 +66,18 @@ func scanCanonicalJSONString(raw string, start int) (end int, plain bool, ok boo
 	}
 	plain = true
 	i := start + 1
+	b := jsonMetaBytes(raw)
 	for i < len(raw) {
+		if len(b)-i >= 32 && b[i] < 0x80 {
+			if plain {
+				i += jsonspan.Encoded(b[i:])
+			} else {
+				i += jsonspan.Plain(b[i:])
+			}
+			if i == len(b) {
+				break
+			}
+		}
 		c := raw[i]
 		if c == '"' {
 			return i + 1, plain, true

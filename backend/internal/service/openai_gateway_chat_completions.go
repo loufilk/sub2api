@@ -333,7 +333,7 @@ func (s *OpenAIGatewayService) forwardChatWithModel(
 	// derive a stable seed from the final upstream model family.
 	billingModel := resolveOpenAIForwardModel(account, originalModel, defaultMappedModel)
 	upstreamModel := normalizeOpenAIModelForUpstream(account, billingModel)
-	if err := validateGPT61CompatRequest(body, upstreamModel); err != nil {
+	if err := validateChatEffort(ctx, body, upstreamModel); err != nil {
 		return nil, rejectGatewayRequest(c, writeChatCompletionsError, err.Error(), err)
 	}
 
@@ -1285,18 +1285,26 @@ func (s *OpenAIGatewayService) handleChatStreamingResponse(
 		}
 
 		var event apicompat.ResponsesStreamEvent
-		if err := json.Unmarshal(payloadBytes, &event); err != nil {
-			logger.L().Warn("openai chat_completions stream: failed to parse event",
-				zap.Error(err),
-				zap.String("request_id", requestID),
-			)
-			return false
+		if _, plain := simpleTextDelta(payloadBytes, &event); plain {
+			// The validated shape contains only text and position metadata.
+			observer.astraHasText = observer.astraHasText || strings.TrimSpace(event.Delta) != ""
+			if refusalDetector != nil && refusalDetector.enabled && event.Delta != "" {
+				refusalDetector.sawContent = true
+			}
+		} else {
+			if err := json.Unmarshal(payloadBytes, &event); err != nil {
+				logger.L().Warn("openai chat_completions stream: failed to parse event",
+					zap.Error(err),
+					zap.String("request_id", requestID),
+				)
+				return false
+			}
+			observer.ObserveOpenAI(payloadBytes, event.Type)
+			if c.Request != nil {
+				regionalMeterObserveUsage(c.Request.Context(), payloadBytes, event.Type)
+			}
+			refusalDetector.ObservePayload(payloadBytes)
 		}
-		observer.ObserveOpenAI(payloadBytes, event.Type)
-		if c.Request != nil {
-			regionalMeterObserveUsage(c.Request.Context(), payloadBytes, event.Type)
-		}
-		refusalDetector.ObservePayload(payloadBytes)
 		s.parseSSEUsageBytesWithType(payloadBytes, event.Type, &usage)
 
 		isTerminalEvent := isOpenAICompatResponsesTerminalEvent(event.Type)

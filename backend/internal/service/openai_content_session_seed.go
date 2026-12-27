@@ -22,6 +22,7 @@ const contentSessionSeedPrefix = "compat_cs_"
 const contentStablePrefixSessionSeedPrefix = "compat_csp_"
 
 type openAISessionRootFields struct {
+	chat               *directChatEntry
 	eventType          gjson.Result
 	response           gjson.Result
 	promptCacheKey     gjson.Result
@@ -196,7 +197,31 @@ func writeOpenAIContentSessionSeedFromFields(w io.Writer, fields openAISessionRo
 	streamFailed := false
 
 	msgs := fields.messages
-	if msgs.Exists() && msgs.IsArray() {
+	if fields.chat != nil {
+		// The same parsed message list is reused by the subsequent bridge.
+		// Stop at the first user: later turns never contribute to the key.
+		prefixOpen := true
+		for _, m := range fields.chat.request.Messages {
+			switch m.Role {
+			case "system", "developer":
+				if !prefixOpen {
+					continue
+				}
+				writePart("|system=")
+			case "user":
+				writePart("|first_user=")
+			default:
+				prefixOpen = false
+				continue
+			}
+			if !writeCanonical(openAIWSPayloadStringView(m.Content)) {
+				return wrote, false
+			}
+			if m.Role == "user" {
+				break
+			}
+		}
+	} else if msgs.Exists() && msgs.IsArray() {
 		systemPrefixOpen := true
 		msgs.ForEach(func(_, msg gjson.Result) bool {
 			role := msg.Get("role").String()
@@ -289,6 +314,10 @@ func deriveOpenAIBodySessionHashes(body []byte, isGrok bool) (currentHash string
 	if !ok {
 		return "", ""
 	}
+	return hashSessionFields(fields, directRoot, isGrok, true)
+}
+
+func hashSessionFields(fields openAISessionRootFields, directRoot, isGrok, needLegacy bool) (currentHash, legacyHash string) {
 	lowerModel := strings.ToLower(strings.TrimSpace(fields.model.String()))
 
 	// 1. 显式 prompt_cache_key（兼容 WS response.* 包装信封）；仅在无非空白前导字节时生效，与 openAIRequestPayloadView 一致。
@@ -324,7 +353,12 @@ func deriveOpenAIBodySessionHashes(body []byte, isGrok bool) (currentHash string
 	}
 	xxh := xxhash.New()
 	sh := sha256.New()
-	tw := &trimTrailingSpaceWriter{dst: io.MultiWriter(xxh, sh)}
+	tw := &trimTrailingSpaceWriter{dst: xxh}
+	// The migration key is only consumed by the optional legacy Redis reads
+	// and writes. The current affinity and upstream prompt keys never change.
+	if needLegacy {
+		tw.dst = io.MultiWriter(xxh, sh)
+	}
 	wrote, streamOK := writeOpenAIContentSessionSeedFromFields(tw, fields, prefix)
 	if !streamOK {
 		seed := deriveOpenAIContentSessionSeedFallbackFromFields(fields)
@@ -339,7 +373,10 @@ func deriveOpenAIBodySessionHashes(body []byte, isGrok bool) (currentHash string
 	if !wrote {
 		return "", ""
 	}
-	return fmt.Sprintf("%016x", xxh.Sum64()), hex.EncodeToString(sh.Sum(nil))
+	if needLegacy {
+		legacyHash = hex.EncodeToString(sh.Sum(nil))
+	}
+	return fmt.Sprintf("%016x", xxh.Sum64()), legacyHash
 }
 
 func grokStickyAffinitySeedWithModel(sessionID, lowerModel string) string {

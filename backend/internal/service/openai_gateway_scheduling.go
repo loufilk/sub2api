@@ -211,7 +211,7 @@ func (s *OpenAIGatewayService) GenerateSessionHash(c *gin.Context, body []byte) 
 		return ""
 	}
 
-	currentHash, legacyHash := deriveOpenAIBodySessionHashes(body, isGrok)
+	currentHash, legacyHash := s.chatSessionHashes(c, body, e, isGrok)
 	if currentHash == "" {
 		return ""
 	}
@@ -220,6 +220,24 @@ func (s *OpenAIGatewayService) GenerateSessionHash(c *gin.Context, body []byte) 
 		c.Set("openai_auth_connection_session_hash", currentHash)
 	}
 	return currentHash
+}
+
+// Only the exact, already validated Chat body can use indexed spans. The
+// envelope has already resolved explicit session IDs before this fallback.
+func (s *OpenAIGatewayService) chatSessionHashes(c *gin.Context, body []byte, e *OpenAIRequestEnvelope, isGrok bool) (string, string) {
+	if e.IndexedChat() && !e.hasInstructions && !e.HasFunctions && !e.chat.hasUnicodeEscape &&
+		!isGrok && c != nil && c.Request != nil && c.Request.URL != nil && c.Request.URL.Path == "/v1/chat/completions" {
+		if parsed, err := directChatRequest(c, body, "standard"); err == nil {
+			fields := openAISessionRootFields{chat: parsed, model: gjson.Result{Type: gjson.String, Str: e.Model}}
+			// Retain the raw messages for the existing canonicalization fallback.
+			fields.messages = gjson.Result{Type: gjson.JSON, Raw: openAIWSPayloadStringView(body[e.MessagesSpan[0]:e.MessagesSpan[1]])}
+			if e.HasTools {
+				fields.tools = parseRawJSONView(body[e.ToolsSpan[0]:e.ToolsSpan[1]])
+			}
+			return hashSessionFields(fields, true, false, s.openAISessionHashReadOldFallbackEnabled() || s.openAISessionHashDualWriteOldEnabled())
+		}
+	}
+	return deriveOpenAIBodySessionHashes(body, isGrok)
 }
 
 // grokStickyAffinitySeed scopes sticky routing by model without changing the
@@ -1650,6 +1668,31 @@ func (s *OpenAIGatewayService) selectAccountWithLoadAwareness(ctx context.Contex
 		})
 	}
 
+	// A prefetched scheduler row is a hint only. Every selected account still
+	// gets the authoritative DB recheck before a slot, as well as the slot
+	// policy check and final turn admission after any wait.
+	recheck := func(candidate, detail *Account) *Account {
+		var fresh *Account
+		if detail == nil {
+			fresh = s.resolveFreshSchedulableOpenAIAccount(ctx, candidate, groupID, platform, requestedModel, false, requiredCapability, requireCompact)
+		} else if accountAllowedByAPIKeyGroup(ctx, candidate) && accountAllowedByAPIKeyGroup(ctx, detail) {
+			fresh = s.checkFreshOpenAISelection(ctx, detail, groupID, platform, requestedModel, false, requiredCapability, requireCompact)
+			if fresh != nil {
+				if vetoed, _ := openAIProfitControlVetoReason(ctx, fresh); vetoed {
+					return nil
+				}
+			}
+		}
+		if fresh == nil {
+			return nil
+		}
+		fresh = s.recheckSelectedOpenAIAccountFromDB(ctx, fresh, groupID, platform, requestedModel, requireCompact, requiredCapability)
+		if fresh == nil || (needsUpstreamCheck && s.isUpstreamModelRestrictedByChannel(ctx, *groupID, fresh, requestedModel, requireCompact)) {
+			return nil
+		}
+		return fresh
+	}
+
 	tryAcquireFromLoadMap := func(loadMap map[int64]*AccountLoadInfo) (*AccountSelectionResult, bool, error) {
 		var available []accountWithLoad
 		for _, acc := range candidates {
@@ -1736,16 +1779,11 @@ func (s *OpenAIGatewayService) selectAccountWithLoadAwareness(ctx context.Contex
 			preferWeightedOpenAIAccount(ctx, selectionOrder, feedback, draw)
 		}
 
-		for _, item := range selectionOrder {
-			fresh := s.resolveFreshSchedulableOpenAIAccount(ctx, item.account, groupID, platform, requestedModel, false, requiredCapability, requireCompact)
+		var page selectionDetailPage
+		for i, item := range selectionOrder {
+			hint := page.lookup(ctx, s, platform, selectionOrder, i)
+			fresh := recheck(item.account, hint)
 			if fresh == nil {
-				continue
-			}
-			fresh = s.recheckSelectedOpenAIAccountFromDB(ctx, fresh, groupID, platform, requestedModel, requireCompact, requiredCapability)
-			if fresh == nil {
-				continue
-			}
-			if needsUpstreamCheck && s.isUpstreamModelRestrictedByChannel(ctx, *groupID, fresh, requestedModel, requireCompact) {
 				continue
 			}
 			result, err := s.tryAcquireAccountSlot(ctx, fresh.ID, fresh.Concurrency)
@@ -1777,15 +1815,8 @@ func (s *OpenAIGatewayService) selectAccountWithLoadAwareness(ctx context.Contex
 			ordered = prioritizeOpenAICompactAccounts(ordered)
 		}
 		for _, acc := range ordered {
-			fresh := s.resolveFreshSchedulableOpenAIAccount(ctx, acc, groupID, platform, requestedModel, false, requiredCapability, requireCompact)
+			fresh := recheck(acc, nil)
 			if fresh == nil {
-				continue
-			}
-			fresh = s.recheckSelectedOpenAIAccountFromDB(ctx, fresh, groupID, platform, requestedModel, requireCompact, requiredCapability)
-			if fresh == nil {
-				continue
-			}
-			if needsUpstreamCheck && s.isUpstreamModelRestrictedByChannel(ctx, *groupID, fresh, requestedModel, requireCompact) {
 				continue
 			}
 			result, err := s.tryAcquireAccountSlot(ctx, fresh.ID, fresh.Concurrency)
@@ -1828,15 +1859,8 @@ func (s *OpenAIGatewayService) selectAccountWithLoadAwareness(ctx context.Contex
 		candidates = prioritizeOpenAICompactAccounts(candidates)
 	}
 	for _, acc := range candidates {
-		fresh := s.resolveFreshSchedulableOpenAIAccount(ctx, acc, groupID, platform, requestedModel, false, requiredCapability, requireCompact)
+		fresh := recheck(acc, nil)
 		if fresh == nil {
-			continue
-		}
-		fresh = s.recheckSelectedOpenAIAccountFromDB(ctx, fresh, groupID, platform, requestedModel, requireCompact, requiredCapability)
-		if fresh == nil {
-			continue
-		}
-		if needsUpstreamCheck && s.isUpstreamModelRestrictedByChannel(ctx, *groupID, fresh, requestedModel, requireCompact) {
 			continue
 		}
 		return s.newSelectionResult(ctx, groupID, fresh, false, nil, "", &AccountWaitPlan{
@@ -1979,6 +2003,10 @@ func (s *OpenAIGatewayService) resolveFreshSchedulableOpenAIAccountBeforeProfit(
 		fresh = current
 	}
 
+	return s.checkFreshOpenAISelection(ctx, fresh, groupID, platform, requestedModel, requireCompact, requiredCapability, ticketCompactOverride...)
+}
+
+func (s *OpenAIGatewayService) checkFreshOpenAISelection(ctx context.Context, fresh *Account, groupID *int64, platform string, requestedModel string, requireCompact bool, requiredCapability OpenAIEndpointCapability, ticketCompactOverride ...bool) *Account {
 	if !isOpenAICompatibleAccountEligibleForRequestBeforeProfit(ctx, fresh, groupID, platform, requestedModel, requireCompact, requiredCapability) {
 		return nil
 	}

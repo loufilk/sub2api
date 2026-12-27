@@ -3397,6 +3397,22 @@ func usesLegacyOpenAIMaxEffort(model string) bool {
 
 // validateGPT61CompatRequest validates the converted request after model
 // mapping and reasoning effort policy application.
+func validateChatEffort(ctx context.Context, body []byte, model string) error {
+	if !requiresGPT61EffortValidation(model) {
+		return nil
+	}
+	if e := OpenAIRequestEnvelopeFor(ctx, body); e.IndexedChat() && !e.HasReasoning && !e.HasOutputConfig && e.ThinkingType == "" {
+		if e.HasReasoningEffort {
+			// Preserve the original literal in validation errors.
+			if openai.ValidateGPT61ReasoningEffort(model, e.FlatReasoningEffort) != nil {
+				return validateGPT61CompatRequest(body, model)
+			}
+		}
+		return validateGPT61EffortSuffix(e.Model, model)
+	}
+	return validateGPT61CompatRequest(body, model)
+}
+
 func validateGPT61CompatRequest(body []byte, model string) error {
 	if !requiresGPT61EffortValidation(model) {
 		return nil
@@ -3428,7 +3444,11 @@ func validateGPT61EffortView(root gjson.Result, model string) error {
 			return err
 		}
 	}
-	requestedModel := openai.CanonicalizeOpenAIModelAliasSpelling(root.Get("model").String())
+	return validateGPT61EffortSuffix(root.Get("model").String(), model)
+}
+
+func validateGPT61EffortSuffix(requested, model string) error {
+	requestedModel := openai.CanonicalizeOpenAIModelAliasSpelling(requested)
 	for _, effort := range []string{"none", "minimal"} {
 		if strings.HasSuffix(strings.ToLower(requestedModel), "-"+effort) {
 			return openai.ValidateGPT61ReasoningEffort(model, effort)

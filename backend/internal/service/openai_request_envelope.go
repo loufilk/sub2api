@@ -1,6 +1,7 @@
 package service
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"slices"
@@ -8,6 +9,7 @@ import (
 	"unicode/utf8"
 	"unsafe"
 
+	"github.com/Wei-Shaw/sub2api/internal/pkg/jsonspan"
 	"github.com/gin-gonic/gin"
 	"github.com/tidwall/gjson"
 )
@@ -31,6 +33,27 @@ type OpenAIRequestEnvelope struct {
 	policyEfforts                                                                      [3]string
 	hasToolEntries, hasResponse, persistentObject, object                              bool
 	chat                                                                               chatValidatedIndex
+	// Negative observations are only conclusive for unambiguous indexed Chat.
+	historyOrMedia, hasInstructions, hasGenerationConfig bool
+	maxTokens                                            [3]int
+}
+
+// IndexedChat is deliberately narrower than the accepted JSON dialect.
+// Escaped, duplicate or case-variant keys must retain the general readers.
+func (e *OpenAIRequestEnvelope) IndexedChat() bool {
+	return e != nil && e.chat.eligible && e.ModelValid && e.StreamValid && !e.HasInput && !e.hasResponse
+}
+
+func (e *OpenAIRequestEnvelope) ChatMaxOutputTokens() (int, bool) {
+	if !e.IndexedChat() || e.hasGenerationConfig {
+		return 0, false
+	}
+	for _, n := range e.maxTokens {
+		if n > 0 {
+			return n, true
+		}
+	}
+	return 0, true
 }
 
 func (e *OpenAIRequestEnvelope) MatchesBody(b []byte) bool {
@@ -77,7 +100,7 @@ func ParseOpenAIRequestEnvelopeValidated(body []byte) *OpenAIRequestEnvelope {
 	return e
 }
 
-var envelopeFields = [...]string{"model", "stream", "service_tier", "prompt_cache_key", "previous_response_id", "input", "messages", "tools", "functions", "metadata", "client_metadata", "reasoning", "reasoning_effort", "output_config", "thinking", "store", "conversation", "response"}
+var envelopeFields = [...]string{"model", "stream", "service_tier", "prompt_cache_key", "previous_response_id", "input", "messages", "tools", "functions", "metadata", "client_metadata", "reasoning", "reasoning_effort", "output_config", "thinking", "store", "conversation", "response", "max_tokens", "max_completion_tokens", "max_output_tokens"}
 
 // Usage reads the scalar representation, while policy only accepts strings.
 func (e *OpenAIRequestEnvelope) readEffort(i int, field gjson.Result) string {
@@ -162,6 +185,17 @@ func (e *OpenAIRequestEnvelope) readField(name string, v gjson.Result) {
 		e.HasConversation = true
 	case "response":
 		e.hasResponse = true
+	case "max_tokens", "max_completion_tokens", "max_output_tokens":
+		if v.Type == gjson.Number && v.Int() > 0 {
+			switch name {
+			case "max_tokens":
+				e.maxTokens[0] = int(v.Int())
+			case "max_completion_tokens":
+				e.maxTokens[1] = int(v.Int())
+			case "max_output_tokens":
+				e.maxTokens[2] = int(v.Int())
+			}
+		}
 	}
 }
 
@@ -285,6 +319,14 @@ func (p *envelopeJSONCursor) value(depth int, e *OpenAIRequestEnvelope, plain *b
 		}
 		child := plain
 		if e != nil && e.object {
+			switch key {
+			case "audio", "modalities", "response_modalities", "thread_id", "conversation_id":
+				e.historyOrMedia = true
+			case "instructions":
+				e.hasInstructions = true
+			case "generation_config", "generationConfig":
+				e.hasGenerationConfig = true
+			}
 			escaped = escaped || strings.Contains(key, `\`)
 			if strings.EqualFold(key, "model") && (key != "model" || seen&1 != 0) {
 				e.gatewayModelNeedsFallback = true
@@ -307,6 +349,25 @@ func (p *envelopeJSONCursor) value(depth int, e *OpenAIRequestEnvelope, plain *b
 		// The plain pointer marks the messages subtree even when media
 		// has already cleared MessagesPlainTextOnly.
 		messageContent := plain != nil && depth == 2 && key == "content"
+		if plain != nil && end == '}' && depth >= 2 {
+			// Do not count image_url inside arbitrary extensions or tool
+			// schemas. The classifier only follows arrays, content and output.
+			if key != "content" && key != "output" {
+				child = nil
+			}
+			if idx != nil && idx.eligible {
+				if key == "image_url" {
+					idx.imageKey = true
+				}
+				if key == "type" && !bytes.HasPrefix(raw, []byte(`"text"`)) && !bytes.HasPrefix(raw, []byte(`"image_url"`)) {
+					idx.otherPartType = true
+				}
+				// A type alone can be media even when no URL was supplied.
+				if key == "type" && bytes.HasPrefix(raw, []byte(`"image_url"`)) {
+					idx.imageKey = true
+				}
+			}
+		}
 		if idx != nil && idx.eligible {
 			switch {
 			case name == "messages" && raw[0] != '[':
@@ -389,7 +450,7 @@ func (p *envelopeJSONCursor) value(depth int, e *OpenAIRequestEnvelope, plain *b
 
 func (p *envelopeJSONCursor) stringBody(idx *chatValidatedIndex) bool {
 	for b := *p; len(b) > 0; {
-		b = b[chatPlainStringRun(b):]
+		b = b[jsonspan.Plain(b):]
 		if len(b) == 0 {
 			return false
 		}

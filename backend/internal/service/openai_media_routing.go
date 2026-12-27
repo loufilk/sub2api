@@ -62,7 +62,7 @@ func (c *openAIMediaCapabilityCache) remember(a *Account, model string, cap open
 
 func (s *OpenAIGatewayService) WithOpenAIMediaRequest(ctx context.Context, body []byte) context.Context {
 	var required openAIMediaCapability
-	if e := OpenAIRequestEnvelopeFor(ctx, body); e != nil && e.MessagesPlainTextOnly && !e.HasInput {
+	if e := OpenAIRequestEnvelopeFor(ctx, body); e != nil && (e.MessagesPlainTextOnly && !e.HasInput || e.IndexedChat() && !e.chat.otherPartType) {
 		if start, end := e.ToolsSpan[0], e.ToolsSpan[1]; e.HasTools && end > start {
 			required = classifyOpenAIMedia(body[start:end], true)
 		}
