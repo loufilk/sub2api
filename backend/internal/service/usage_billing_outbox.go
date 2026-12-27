@@ -29,6 +29,7 @@ type usageOutbox struct {
 	pg                                            WalletJournal
 	fallbacks                                     atomic.Uint64
 	writer                                        outboxWriter
+	recovery                                      walletRecoveryMetrics
 	db                                            *sql.DB
 	staged, recovered, storageErrors, retryErrors atomic.Uint64
 	pending, blocked                              atomic.Int64
@@ -51,24 +52,42 @@ const (
 var currentUsageOutbox atomic.Pointer[usageOutbox]
 
 type UsageOutboxStats struct {
-	Fallbacks         uint64 `json:"fallbacks"`
-	WriteTransactions uint64 `json:"write_transactions"`
-	WriteOperations   uint64 `json:"write_operations"`
-	MaxBatchSize      uint64 `json:"max_batch_size"`
-	Enabled           bool   `json:"enabled"`
-	Pending           int64  `json:"pending"`
-	Blocked           int64  `json:"blocked"`
-	Staged            uint64 `json:"staged"`
-	Recovered         uint64 `json:"recovered"`
-	StorageErrors     uint64 `json:"storage_errors"`
-	RetryErrors       uint64 `json:"retry_errors"`
+	SQL               *WalletSQLStats      `json:"sql,omitempty"`
+	Queue             *WalletQueueSnapshot `json:"queue,omitempty"`
+	RecoveryPages     uint64               `json:"recovery_pages"`
+	Claimed           uint64               `json:"claimed"`
+	IntakeErrors      uint64               `json:"intake_errors"`
+	AckErrors         uint64               `json:"ack_errors"`
+	HandoffNS         int64                `json:"handoff_ns"`
+	CollectNS         int64                `json:"collect_ns"`
+	CompletionNS      int64                `json:"completion_ns"`
+	Fallbacks         uint64               `json:"fallbacks"`
+	WriteTransactions uint64               `json:"write_transactions"`
+	WriteOperations   uint64               `json:"write_operations"`
+	MaxBatchSize      uint64               `json:"max_batch_size"`
+	Enabled           bool                 `json:"enabled"`
+	Pending           int64                `json:"pending"`
+	Blocked           int64                `json:"blocked"`
+	Staged            uint64               `json:"staged"`
+	Recovered         uint64               `json:"recovered"`
+	StorageErrors     uint64               `json:"storage_errors"`
+	RetryErrors       uint64               `json:"retry_errors"`
 }
 
 func (o *usageOutbox) stats() UsageOutboxStats {
 	if o == nil {
 		return UsageOutboxStats{}
 	}
+	var sqlStats *WalletSQLStats
+	if s, ok := o.pg.(interface{ WalletSQLStats() WalletSQLStats }); ok {
+		snapshot := s.WalletSQLStats()
+		sqlStats = &snapshot
+	}
 	return UsageOutboxStats{
+		SQL: sqlStats, Queue: o.recovery.last.Load(),
+		RecoveryPages: o.recovery.pages.Load(), Claimed: o.recovery.claimed.Load(),
+		IntakeErrors: o.writer.intakeErrors.Load(), AckErrors: o.writer.ackErrors.Load() + o.recovery.failures.Load(),
+		HandoffNS: o.writer.handoff.Load(), CollectNS: o.writer.collect.Load(), CompletionNS: o.writer.completion.Load(),
 		Fallbacks: o.fallbacks.Load(),
 		Enabled:   true, Pending: o.pending.Load(), Blocked: o.blocked.Load(), Staged: o.staged.Load(),
 		Recovered: o.recovered.Load(), StorageErrors: o.storageErrors.Load(), RetryErrors: o.retryErrors.Load(),
@@ -397,18 +416,34 @@ func (o *usageOutbox) due(ctx context.Context) ([]outboxTicket, error) {
 // transaction checks both hot and archived claims and owns the wallet merge,
 // token quote, quota changes, and usage insert. No re-pricing on recovery.
 func (o *usageOutbox) replay(ctx context.Context, t outboxTicket, repo UsageSettlementRepository, cache *BillingCacheService, auth APIKeyAuthCacheInvalidator) *outboxWrite {
-	var e outboxEnvelope
-	if json.Unmarshal(t.payload, &e) != nil || !e.matches(t.request, t.apiKey, t.fingerprint) ||
-		t.attempts >= outboxMaxAttempts || time.Since(time.UnixMilli(t.created)) >= outboxMaxAge {
+	e := decodeWalletTicket(t)
+	if e == nil {
 		return outboxTransition(t.id, outboxBlocked, 0)
 	}
+	var rec *UsageBillingRecovery
+	var err error
+	if t.state == outboxPending {
+		rec, err = repo.ApplyUsage(ctx, &e.Command, &e.Usage)
+	}
+	return o.completeWalletReplay(ctx, t, e, rec, err, cache, auth)
+}
+
+func decodeWalletTicket(t outboxTicket) *outboxEnvelope {
+	var e outboxEnvelope
+	if (t.state != outboxPending && t.state != outboxCacheOnly) || json.Unmarshal(t.payload, &e) != nil || !e.matches(t.request, t.apiKey, t.fingerprint) ||
+		t.attempts >= outboxMaxAttempts || time.Since(time.UnixMilli(t.created)) >= outboxMaxAge {
+		return nil
+	}
 	e.Usage.SLAExcluded = e.SLAExcluded
+	return &e
+}
+
+func (o *usageOutbox) completeWalletReplay(ctx context.Context, t outboxTicket, e *outboxEnvelope, rec *UsageBillingRecovery, err error, cache *BillingCacheService, auth APIKeyAuthCacheInvalidator) *outboxWrite {
 	state := t.state
 	var failure error
 	if state == outboxPending {
 		// Bypass the local writer, never nest tickets. Ownership and fingerprint
 		// conflicts require reconciliation rather than endless replay.
-		rec, err := repo.ApplyUsage(ctx, &e.Command, &e.Usage)
 		switch {
 		case BillingReceiptConfirmed(err), err == nil && rec != nil && rec.Settled:
 			state = outboxCacheOnly
@@ -433,7 +468,11 @@ func (o *usageOutbox) replay(ctx context.Context, t outboxTicket, repo UsageSett
 }
 
 func (o *usageOutbox) finishReplays(changes []*outboxWrite) bool {
+	if len(changes) == 0 {
+		return true
+	}
 	if err := o.commitWrites(changes); err != nil {
+		o.recovery.failures.Add(uint64(len(changes)))
 		o.storageError(err)
 		return false
 	}
@@ -508,6 +547,9 @@ func (p *UsageRecordWorkerPool) startJournalRecovery(ctx context.Context, o *usa
 			cycle, stop := context.WithTimeout(ctx, 5*time.Second)
 			if o.pg != nil {
 				o.recoverPostgres(cycle, cache, auth)
+				if cycle.Err() == nil {
+					o.observeBacklog(cycle)
+				}
 			} else {
 				if p.primary != nil && o == p.primary.reserve {
 					o.requeueWalletIntents(cycle)

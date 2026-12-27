@@ -5,6 +5,7 @@ import (
 	"database/sql"
 	"errors"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/Wei-Shaw/sub2api/internal/service"
@@ -17,14 +18,17 @@ const walletReceiptBatchLimit = 64
 const walletReceiptWait = time.Millisecond
 
 type walletSettlementBatches struct {
-	mu   sync.Mutex
-	open map[int64]*walletSettlementBatch
+	mu                       sync.Mutex
+	open                     map[int64]*walletSettlementBatch
+	groups, calls, fallbacks atomic.Uint64
+	waitNS                   atomic.Int64
 }
 
 type walletSettlementBatch struct {
 	calls               []*walletSettlementCall
 	sealed              bool
 	full, started, done chan struct{}
+	enqueued            time.Time
 }
 
 type walletSettlementCall struct {
@@ -39,10 +43,22 @@ type walletSettlementCall struct {
 // includes journal replays, which would otherwise compete with live traffic
 // for the same key and quota rows. No SQL permit is held while waiting.
 func (b *walletSettlementBatches) submit(r *usageBillingRepository, call *walletSettlementCall) {
-	user := call.cmd.UserID
+	b.submitGroup(r, []*walletSettlementCall{call}, walletReceiptWait)
+}
+
+// A recovery group is at most half a receipt batch, leaving room for live
+// calls. All its entries have the same user and context. Once admitted, the
+// leader owns the calls until completion, even after caller cancellation.
+func (b *walletSettlementBatches) submitGroup(r *usageBillingRepository, calls []*walletSettlementCall, collect time.Duration) {
+	user, ctx := calls[0].cmd.UserID, calls[0].ctx
+	fail := func(err error) {
+		for _, c := range calls {
+			c.err = err
+		}
+	}
 	for {
-		if err := call.ctx.Err(); err != nil {
-			call.err = err
+		if err := ctx.Err(); err != nil {
+			fail(err)
 			return
 		}
 		b.mu.Lock()
@@ -52,16 +68,16 @@ func (b *walletSettlementBatches) submit(r *usageBillingRepository, call *wallet
 		tail := b.open[user]
 		if tail == nil || tail.sealed {
 			group := &walletSettlementBatch{
-				calls: []*walletSettlementCall{call},
-				full:  make(chan struct{}), started: make(chan struct{}), done: make(chan struct{}),
+				calls: append([]*walletSettlementCall(nil), calls...), enqueued: time.Now(),
+				full: make(chan struct{}), started: make(chan struct{}), done: make(chan struct{}),
 			}
 			b.open[user] = group
 			b.mu.Unlock()
-			b.run(r, user, group, tail)
+			b.run(r, user, group, tail, collect)
 			return
 		}
-		if len(tail.calls) < walletReceiptBatchLimit {
-			tail.calls = append(tail.calls, call)
+		if len(tail.calls)+len(calls) <= walletReceiptBatchLimit {
+			tail.calls = append(tail.calls, calls...)
 			if len(tail.calls) == walletReceiptBatchLimit {
 				close(tail.full)
 			}
@@ -73,19 +89,19 @@ func (b *walletSettlementBatches) submit(r *usageBillingRepository, call *wallet
 		b.mu.Unlock()
 		select {
 		case <-tail.started:
-		case <-call.ctx.Done():
-			call.err = call.ctx.Err()
+		case <-ctx.Done():
+			fail(ctx.Err())
 			return
 		}
 	}
 }
 
-func (b *walletSettlementBatches) run(r *usageBillingRepository, user int64, group, previous *walletSettlementBatch) {
+func (b *walletSettlementBatches) run(r *usageBillingRepository, user int64, group, previous *walletSettlementBatch, collect time.Duration) {
 	if previous != nil {
 		<-previous.done
-	} else {
+	} else if collect > 0 {
 		select {
-		case <-time.After(walletReceiptWait):
+		case <-time.After(collect):
 		case <-group.full:
 		}
 	}
@@ -102,35 +118,66 @@ func (b *walletSettlementBatches) run(r *usageBillingRepository, user int64, gro
 		b.mu.Unlock()
 	}()
 
+	b.waitNS.Add(time.Since(group.enqueued).Nanoseconds())
+	b.groups.Add(1)
+	b.calls.Add(uint64(len(group.calls)))
 	ready := group.calls[:0]
 	for _, c := range group.calls {
 		if c.err = c.ctx.Err(); c.err == nil {
 			ready = append(ready, c)
 		}
 	}
-	r.settleWalletCalls(ready)
+	if r.settleWalletCalls(ready) {
+		b.fallbacks.Add(1)
+	}
 }
 
 // Only split on a known pre-commit rejection. A database outage must not
 // result in a fan-out of attempts, and a lost COMMIT must never be retried here.
 var errWalletSingles = errors.New("wallet batch needs individual settlement")
 
-func (r *usageBillingRepository) settleWalletCalls(calls []*walletSettlementCall) {
+// A prior receipt or archived claim is discovered before any financial
+// effects. The transaction has rolled back by the time its bitmap is used.
+type priorWalletClaims []bool
+
+func (priorWalletClaims) Error() string { return "wallet batch contains prior claims" }
+
+func (r *usageBillingRepository) settleWalletCalls(calls []*walletSettlementCall) bool {
+	return r.settleWalletGroup(calls, true)
+}
+
+func (r *usageBillingRepository) settleWalletGroup(calls []*walletSettlementCall, split bool) bool {
 	if len(calls) == 0 {
-		return
+		return false
 	}
 	if len(calls) > 1 && r.balanceMergeEnabled(calls[0].cmd.UserID) {
 		err := r.commitWalletBatch(calls)
 		if err == nil {
-			return
+			return false
+		}
+		if fresh, ok := err.(priorWalletClaims); ok && split {
+			// Resolve old receipts individually and keep contiguous new runs
+			// batched. Split only once, in order, and re-check all claims.
+			for i := 0; i < len(calls); {
+				end := i + 1
+				if fresh[i] {
+					for end < len(calls) && fresh[end] {
+						end++
+					}
+				}
+				r.settleWalletGroup(calls[i:end], false)
+				i = end
+			}
+			return true
 		}
 		var pg *pq.Error
 		rowError := errors.As(err, &pg) && (pg.Code.Class() == "22" || pg.Code.Class() == "23" || pg.Code == "P0001")
-		if !rowError && !errors.Is(err, errWalletSingles) {
+		_, prior := err.(priorWalletClaims)
+		if !rowError && !prior && !errors.Is(err, errWalletSingles) {
 			for _, c := range calls {
 				c.err = err
 			}
-			return
+			return false
 		}
 	}
 	// Both rollback and SQL permit release have completed. Use the original
@@ -138,6 +185,7 @@ func (r *usageBillingRepository) settleWalletCalls(calls []*walletSettlementCall
 	for _, c := range calls {
 		c.receipt, c.err = r.ApplyUsage(c.ctx, c.cmd, c.usage)
 	}
+	return len(calls) > 1
 }
 
 func (r *usageBillingRepository) commitWalletBatch(calls []*walletSettlementCall) error {
@@ -180,7 +228,7 @@ func (r *usageBillingRepository) commitWalletBatch(calls []*walletSettlementCall
 		if !fresh {
 			// Includes archived fingerprints. Resolve existing canonical
 			// receipts individually after rolling back all new claims.
-			return errWalletSingles
+			return priorWalletClaims(applied)
 		}
 		out[i].Result = &service.UsageBillingApplyResult{Applied: true, BalanceQueued: true}
 	}

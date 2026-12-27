@@ -5,6 +5,7 @@ import (
 	"database/sql"
 	"errors"
 	"log/slog"
+	"sync/atomic"
 	"time"
 
 	"github.com/Wei-Shaw/sub2api/internal/config"
@@ -15,10 +16,12 @@ import (
 var _ service.WalletJournalProvider = (*usageBillingRepository)(nil)
 
 type postgresWalletJournal struct {
-	db         *sql.DB
-	settlement *usageBillingRepository
-	ownsPool   bool
-	batches    walletSettlementBatches
+	db                               *sql.DB
+	settlement                       *usageBillingRepository
+	ownsPool                         bool
+	batches                          walletSettlementBatches
+	beginNS, executeNS, commitNS     atomic.Int64
+	attempts, writeGroups, compacted atomic.Uint64
 }
 
 // A separate, bounded pool keeps intake and direct wallet settlement from
@@ -74,29 +77,105 @@ func (j *postgresWalletJournal) ApplyUsage(ctx context.Context, c *service.Usage
 	j.batches.submit(j.settlement, call)
 	return call.receipt, call.err
 }
+
+// ApplyWalletReplays runs already journaled commands, never the intake path.
+// Validate again at the repository boundary. Non-mergeable commands keep
+// the individual settlement semantics used by the live path.
+func (j *postgresWalletJournal) ApplyWalletReplays(ctx context.Context, group []*service.WalletReplay) {
+	if len(group) == 0 {
+		return
+	}
+	calls := make([]*walletSettlementCall, 0, len(group))
+	for _, c := range group {
+		e := c.Event
+		if e == nil || !validUsageBillingPair(&e.Command, &e.Usage) || !canQueueBalance(&e.Command, &e.Usage) ||
+			!j.settlement.balanceMergeEnabled(e.Command.UserID) || e.Command.UserID != group[0].Event.Command.UserID || len(group) > walletReceiptBatchLimit/2 {
+			for _, x := range group {
+				if x.Event == nil {
+					x.Err = service.ErrUsageBillingRequestConflict
+					continue
+				}
+				x.Receipt, x.Err = j.ApplyUsage(ctx, &x.Event.Command, &x.Event.Usage)
+			}
+			return
+		}
+		e.Command.Normalize()
+		calls = append(calls, &walletSettlementCall{ctx: ctx, cmd: &e.Command, usage: &e.Usage})
+	}
+	j.batches.submitGroup(j.settlement, calls, 0)
+	for i, c := range group {
+		c.Receipt, c.Err = calls[i].receipt, calls[i].err
+	}
+}
+
 func (j *postgresWalletJournal) WalletBacklog(ctx context.Context) (pending, blocked int64, err error) {
 	err = j.db.QueryRowContext(ctx, `SELECT count(*) FILTER (WHERE state IN (0,1)),count(*) FILTER (WHERE state=2)
         FROM billing_wallet_journal`).Scan(&pending, &blocked)
 	return
 }
 
-// Process contiguous groups in order so a late ACK cannot delete a newer
-// generation of the same request. SQL is constant sized regardless of batch
-// size. Only a successful synchronous COMMIT publishes the ticket IDs.
+func (j *postgresWalletJournal) WalletSQLStats() service.WalletSQLStats {
+	p := j.db.Stats()
+	return service.WalletSQLStats{
+		BeginNS: j.beginNS.Load(), ExecuteNS: j.executeNS.Load(), CommitNS: j.commitNS.Load(),
+		Attempts: j.attempts.Load(), WriteGroups: j.writeGroups.Load(), CompactedBatches: j.compacted.Load(),
+		PoolMax: p.MaxOpenConnections, PoolInUse: p.InUse, PoolWaits: p.WaitCount, PoolWaitNS: p.WaitDuration.Nanoseconds(),
+		ReceiptBatches: j.batches.groups.Load(), ReceiptCalls: j.batches.calls.Load(),
+		ReceiptWaitNS: j.batches.waitNS.Load(), ReceiptFallbacks: j.batches.fallbacks.Load(),
+	}
+}
+
+func (j *postgresWalletJournal) WalletQueueSnapshot(ctx context.Context) (s service.WalletQueueSnapshot, err error) {
+	err = j.db.QueryRowContext(ctx, `WITH t AS (SELECT floor(extract(epoch FROM statement_timestamp())*1000)::bigint AS ms)
+        SELECT t.ms, count(*) FILTER (WHERE state=0), count(*) FILTER (WHERE state=1),
+               count(*) FILTER (WHERE state=2),count(*) FILTER (WHERE state IN (0,1) AND due_ms<=t.ms),
+               COALESCE(max(t.ms-created_ms) FILTER (WHERE state IN (0,1)),0)
+        FROM t LEFT JOIN billing_wallet_journal ON true GROUP BY t.ms`).Scan(
+		&s.SampledMS, &s.Pending, &s.CacheOnly, &s.Blocked, &s.Due, &s.OldestMS)
+	return s, err
+}
+
+// Only publish IDs after synchronous commit. Results always follow the original
+// caller order, even when disjoint inserts and acknowledgements were compacted.
 func (j *postgresWalletJournal) PersistWalletBatch(ctx context.Context, ops []service.WalletMutation) ([]service.WalletMutationResult, error) {
 	if len(ops) == 0 || len(ops) > 128 {
 		return nil, errors.New("invalid wallet journal batch")
 	}
+	j.attempts.Add(1)
+	started := time.Now()
 	tx, err := j.db.BeginTx(ctx, nil)
+	j.beginNS.Add(time.Since(started).Nanoseconds())
 	if err != nil {
 		return nil, err
 	}
 	defer tx.Rollback()
+	started = time.Now()
+	results, err := j.writeWalletGroups(ctx, tx, ops)
+	j.executeNS.Add(time.Since(started).Nanoseconds())
+	if err != nil {
+		return nil, err
+	}
+	started = time.Now()
+	err = tx.Commit()
+	j.commitNS.Add(time.Since(started).Nanoseconds())
+	if err != nil {
+		return nil, err
+	}
+	return results, nil
+}
+
+func (j *postgresWalletJournal) writeWalletGroups(ctx context.Context, tx *sql.Tx, ops []service.WalletMutation) ([]service.WalletMutationResult, error) {
+	var err error
 	if _, err = tx.ExecContext(ctx, "SET LOCAL synchronous_commit = on"); err != nil {
+		return nil, err
+	}
+	ops, positions, err := compactWalletWrites(ctx, tx, ops)
+	if err != nil {
 		return nil, err
 	}
 	results := make([]service.WalletMutationResult, len(ops))
 	for start := 0; start < len(ops); {
+		j.writeGroups.Add(1)
 		insert := ops[start].Insert != nil
 		end := start + 1
 		for end < len(ops) && (ops[end].Insert != nil) == insert {
@@ -112,8 +191,13 @@ func (j *postgresWalletJournal) PersistWalletBatch(ctx context.Context, ops []se
 		}
 		start = end
 	}
-	if err = tx.Commit(); err != nil {
-		return nil, err
+	if positions != nil {
+		j.compacted.Add(1)
+		restored := make([]service.WalletMutationResult, len(results))
+		for i, pos := range positions {
+			restored[pos] = results[i]
+		}
+		return restored, nil
 	}
 	return results, nil
 }

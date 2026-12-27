@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"sync"
 	"sync/atomic"
+	"time"
 
 	"github.com/Wei-Shaw/sub2api/internal/config"
 )
@@ -98,46 +99,139 @@ func (o *usageOutbox) commitPostgres(ctx context.Context, batch []*outboxWrite) 
 	return nil
 }
 
-// Recovery claims are durable and leased. Do not hold a SQL connection across
-// settlement or cache work. A stopped process leaves its claims for the next
-// instance. Replaying only invalidates caches, never repeats a balance delta.
+// WalletReplay is owned by the recovery worker until the synchronous call
+// returns. Only validated, pending tickets for one user enter this interface.
+type WalletReplay struct {
+	Event   *UsageBillingEvent
+	Receipt *UsageBillingRecovery
+	Err     error
+}
+
+type walletReplayBatcher interface {
+	ApplyWalletReplays(context.Context, []*WalletReplay)
+}
+
+const walletRecoveryPage = 32
+
+// Limit leases to one page. Complete its durable ACK before claiming more.
+// A failed ACK or an abandoned claim remains protected by the existing lease.
 func (o *usageOutbox) recoverPostgres(ctx context.Context, cache *BillingCacheService, auth APIKeyAuthCacheInvalidator) {
-	tickets, err := o.pg.ClaimWalletBatch(ctx, outboxBatchLimit)
-	if err != nil {
-		if ctx.Err() == nil {
-			o.storageError(err)
-		}
-		return
-	}
-	if len(tickets) == 0 {
-		return
-	}
-	changes := make([]*outboxWrite, len(tickets))
-	var next atomic.Int64
-	var workers sync.WaitGroup
 	parallelism := 8
 	if limited, ok := o.pg.(interface{ RecoveryParallelism() int }); ok {
 		parallelism = max(1, min(parallelism, limited.RecoveryParallelism()))
 	}
-	for range min(parallelism, len(tickets)) {
-		workers.Go(func() {
-			for ctx.Err() == nil {
-				i := int(next.Add(1)) - 1
-				if i >= len(tickets) {
-					return
-				}
-				t := tickets[i]
-				changes[i] = o.replay(ctx, outboxTicket{id: t.ID, state: t.State, attempts: t.Attempts, created: t.CreatedMS,
-					request: t.RequestID, apiKey: t.APIKeyID, fingerprint: t.Fingerprint, payload: t.Payload}, o.pg, cache, auth)
+	for claimed := 0; claimed < outboxBatchLimit && ctx.Err() == nil; {
+		limit := min(walletRecoveryPage, outboxBatchLimit-claimed)
+		if deadline, ok := ctx.Deadline(); ok {
+			remaining := time.Until(deadline)
+			if remaining < 500*time.Millisecond {
+				return
 			}
-		})
+			if remaining < 2*time.Second {
+				limit = min(limit, 16)
+			}
+		}
+		tickets, err := o.pg.ClaimWalletBatch(ctx, limit)
+		if err != nil {
+			if ctx.Err() == nil {
+				o.storageError(err)
+			}
+			return
+		}
+		if len(tickets) == 0 {
+			return
+		}
+		claimed += len(tickets)
+		o.recovery.pages.Add(1)
+		o.recovery.claimed.Add(uint64(len(tickets)))
+		if !o.recoverWalletPage(ctx, tickets, parallelism, cache, auth) || len(tickets) < limit {
+			return
+		}
 	}
-	workers.Wait()
+}
+
+// Share the same eligibility, receipt and cache-only state machine as the
+// SQLite fallback. Batch-capable repositories join the live per-wallet lane.
+func (o *usageOutbox) recoverWalletPage(ctx context.Context, tickets []WalletTicket, parallelism int, cache *BillingCacheService, auth APIKeyAuthCacheInvalidator) bool {
+	type work struct {
+		ticket   outboxTicket
+		envelope *outboxEnvelope
+		call     WalletReplay
+	}
+	page := make([]work, len(tickets))
+	changes := make([]*outboxWrite, len(tickets))
+	batches := make([][]*WalletReplay, 0, len(tickets))
+	byUser := make(map[int64]int)
+	batcher, canBatch := o.pg.(walletReplayBatcher)
+	for i, t := range tickets {
+		w := &page[i]
+		w.ticket = outboxTicket{id: t.ID, state: t.State, attempts: t.Attempts, created: t.CreatedMS, request: t.RequestID, apiKey: t.APIKeyID, fingerprint: t.Fingerprint, payload: t.Payload}
+		w.envelope = decodeWalletTicket(w.ticket)
+		if w.envelope == nil {
+			changes[i] = outboxTransition(t.ID, outboxBlocked, 0)
+			continue
+		}
+		if t.State == outboxCacheOnly {
+			continue
+		}
+		w.call.Event = &w.envelope.UsageBillingEvent
+		user := w.call.Event.Command.UserID
+		idx, found := byUser[user]
+		if !found || !canBatch {
+			idx = len(batches)
+			byUser[user] = idx
+			batches = append(batches, nil)
+		}
+		batches[idx] = append(batches[idx], &w.call)
+	}
+	runWalletWork(parallelism, len(batches), func(i int) {
+		calls := batches[i]
+		if ctx.Err() != nil {
+			// Never release or increment an unstarted lease without an owner token.
+			for _, c := range calls {
+				c.Event = nil
+			}
+			return
+		}
+		if canBatch && len(calls) > 1 {
+			batcher.ApplyWalletReplays(ctx, calls)
+			return
+		}
+		c := calls[0]
+		c.Receipt, c.Err = o.pg.ApplyUsage(ctx, &c.Event.Command, &c.Event.Usage)
+	})
+	runWalletWork(parallelism, len(page), func(i int) {
+		w := &page[i]
+		if changes[i] != nil {
+			return
+		}
+		if w.call.Event == nil && (w.ticket.state == outboxPending || ctx.Err() != nil) {
+			return
+		}
+		changes[i] = o.completeWalletReplay(ctx, w.ticket, w.envelope, w.call.Receipt, w.call.Err, cache, auth)
+	})
 	ready := changes[:0]
 	for _, x := range changes {
 		if x != nil {
 			ready = append(ready, x)
 		}
 	}
-	o.finishReplays(ready)
+	return o.finishReplays(ready)
+}
+
+func runWalletWork(parallelism, count int, f func(int)) {
+	var next atomic.Int64
+	var workers sync.WaitGroup
+	for range min(parallelism, count) {
+		workers.Go(func() {
+			for {
+				i := int(next.Add(1)) - 1
+				if i >= count {
+					return
+				}
+				f(i)
+			}
+		})
+	}
+	workers.Wait()
 }

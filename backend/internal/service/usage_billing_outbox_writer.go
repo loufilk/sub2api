@@ -34,6 +34,8 @@ type outboxWriter struct {
 	in                                chan *outboxWrite
 	stopped                           chan struct{}
 	transactions, operations, largest atomic.Uint64
+	intakeErrors, ackErrors           atomic.Uint64
+	handoff, collect, completion      atomic.Int64
 }
 
 func (o *usageOutbox) startWriter() {
@@ -49,8 +51,18 @@ func (o *usageOutbox) write(x *outboxWrite) error {
 	return o.writeContext(context.Background(), x)
 }
 
-func (o *usageOutbox) writeContext(ctx context.Context, x *outboxWrite) error {
+func (o *usageOutbox) writeContext(ctx context.Context, x *outboxWrite) (err error) {
 	w := &o.writer
+	start := time.Now()
+	defer func() {
+		if err != nil {
+			if x.insert != nil || x.intent != nil {
+				w.intakeErrors.Add(1)
+			} else {
+				w.ackErrors.Add(1)
+			}
+		}
+	}()
 	w.mu.RLock()
 	if w.closed {
 		w.mu.RUnlock()
@@ -70,7 +82,10 @@ func (o *usageOutbox) writeContext(ctx context.Context, x *outboxWrite) error {
 		w.mu.RUnlock()
 		return context.DeadlineExceeded
 	}
+	accepted := time.Now()
+	w.handoff.Add(accepted.Sub(start).Nanoseconds())
 	<-x.done
+	w.completion.Add(time.Since(accepted).Nanoseconds())
 	return x.err
 }
 
@@ -78,6 +93,7 @@ func (o *usageOutbox) writeLoop() {
 	w := &o.writer
 	defer close(w.stopped)
 	for first := range w.in {
+		start := time.Now()
 		batch := make([]*outboxWrite, 1, outboxBatchLimit)
 		batch[0] = first
 		wait := outboxBatchWait
@@ -99,6 +115,7 @@ func (o *usageOutbox) writeLoop() {
 			}
 		}
 		timer.Stop()
+		w.collect.Add(time.Since(start).Nanoseconds())
 		err := o.commitWrites(batch)
 		for _, x := range batch {
 			if err != nil {
