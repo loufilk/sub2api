@@ -1,4 +1,4 @@
-.PHONY: build build-linux build-windows build-darwin generate test test-unit test-unit-packages test-collection test-integration test-e2e
+.PHONY: build build-linux build-distill build-windows build-darwin generate test test-unit test-unit-packages test-collection test-integration test-e2e
 
 VERSION ?= $(shell ./scripts/resolve-version.sh)
 LDFLAGS ?= -s -w -X main.Version=$(VERSION)
@@ -8,6 +8,10 @@ build:
 
 build-linux:
 	CGO_ENABLED=0 GOOS=linux GOARCH=amd64 go build -tags embed -ldflags="$(LDFLAGS)" -trimpath -o sub2api ./cmd/server
+
+# Build after preparing the same embedded UI assets as build-linux.
+build-distill:
+	CGO_ENABLED=0 GOOS=linux GOARCH=amd64 go build -tags 'embed,distill' -ldflags="$(LDFLAGS) -X main.Commit=$(shell git rev-parse HEAD)" -trimpath -o sub2api-distill ./cmd/server
 
 build-windows:
 	CGO_ENABLED=0 GOOS=windows GOARCH=amd64 go build -tags embed -ldflags="$(LDFLAGS)" -trimpath -o sub2api ./cmd/server
