@@ -94,7 +94,7 @@ func (r *openAIOAuthReauthRepository) CheckLegacyAuthConnectionEgress(ctx contex
 
 func checkLegacyAuthConnectionEgress(ctx context.Context, reader sqlQueryer, accountID int64) error {
 	var managed bool
-	err := scanSingleRow(ctx, reader, `SELECT EXISTS(SELECT 1 FROM openai_auth_connection_policies p WHERE p.account_id IN (a.id,a.parent_account_id) AND p.enabled)
+	err := scanSingleRow(routePlanContext(ctx, reader), reader, `SELECT EXISTS(SELECT 1 FROM openai_auth_connection_policies p WHERE p.account_id IN (a.id,a.parent_account_id) AND p.enabled)
 		FROM accounts a WHERE `+authEgressEligible, []any{accountID}, &managed)
 	if errors.Is(err, sql.ErrNoRows) {
 		return &service.OpenAITurnAdmissionError{Reason: "account_ineligible"}

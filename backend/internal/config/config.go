@@ -2066,13 +2066,16 @@ func (s *ServerConfig) Address() string {
 // DatabaseConfig 数据库连接配置
 // 性能优化：新增连接池参数，避免频繁创建/销毁连接
 type DatabaseConfig struct {
-	MigrationMode string `mapstructure:"migration_mode"`
-	Host          string `mapstructure:"host"`
-	Port          int    `mapstructure:"port"`
-	User          string `mapstructure:"user"`
-	Password      string `mapstructure:"password"`
-	DBName        string `mapstructure:"dbname"`
-	SSLMode       string `mapstructure:"sslmode"`
+	// PrepareRouteReads reuses a bounded set of read-only routing statements
+	// on direct PostgreSQL connections. Disable for transaction poolers.
+	PrepareRouteReads bool   `mapstructure:"prepare_route_reads"`
+	MigrationMode     string `mapstructure:"migration_mode"`
+	Host              string `mapstructure:"host"`
+	Port              int    `mapstructure:"port"`
+	User              string `mapstructure:"user"`
+	Password          string `mapstructure:"password"`
+	DBName            string `mapstructure:"dbname"`
+	SSLMode           string `mapstructure:"sslmode"`
 	// 连接池配置（性能优化：可配置化连接池参数）
 	// MaxOpenConns: 最大打开连接数，控制数据库连接上限，防止资源耗尽
 	MaxOpenConns int `mapstructure:"max_open_conns"`
@@ -4793,6 +4796,7 @@ func (d *DatabaseConfig) ValidateMigrationMode() error {
 
 func setDatabaseDefaults(set func(string, any)) {
 	set("database.migration_mode", DatabaseMigrationModeApply)
+	set("database.prepare_route_reads", DistillBuild)
 	set("database.host", "localhost")
 	set("database.port", 5432)
 	set("database.user", "postgres")

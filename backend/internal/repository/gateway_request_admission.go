@@ -63,7 +63,7 @@ func (r *accountRepository) readSlotPolicy(ctx context.Context, id int64, confir
 	if confirm {
 		query += " FOR KEY SHARE OF a"
 	}
-	rows, err := r.sql.QueryContext(ctx, query, id)
+	rows, err := r.sql.QueryContext(routePlanContext(ctx, r.sql), query, id)
 	if err != nil {
 		return p, err
 	}

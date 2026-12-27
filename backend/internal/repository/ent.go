@@ -5,6 +5,7 @@ package repository
 import (
 	"context"
 	"database/sql"
+	"database/sql/driver"
 	"errors"
 	"fmt"
 	"log/slog"
@@ -84,6 +85,24 @@ func isTransientDatabaseInitializationError(err error) bool {
 	return code == "57P03" || strings.HasPrefix(code, "08")
 }
 
+func openGatewayPostgres(dsn string, prepareReads, timing bool) (*sql.DB, error) {
+	if !prepareReads && !timing {
+		return sql.Open("postgres", dsn)
+	}
+	pg, err := pq.NewConnector(dsn)
+	if err != nil {
+		return nil, err
+	}
+	var connector driver.Connector = pg
+	if prepareReads {
+		connector = routePlanConnector{connector}
+	}
+	if timing {
+		connector = newServerTimingConnector(connector)
+	}
+	return sql.OpenDB(connector), nil
+}
+
 // InitEnt 初始化 Ent ORM 客户端并返回客户端实例和底层的 *sql.DB。
 //
 // 该函数执行以下操作：
@@ -117,20 +136,11 @@ func InitEnt(cfg *config.Config) (*ent.Client, *sql.DB, error) {
 
 	// 使用 Ent 的 SQL 驱动打开 PostgreSQL 连接。
 	// dialect.Postgres 指定使用 PostgreSQL 方言进行 SQL 生成。
-	var drv *entsql.Driver
-	if cfg.Server.EnableServerTiming {
-		connector, err := pq.NewConnector(dsn)
-		if err != nil {
-			return nil, nil, err
-		}
-		drv = entsql.OpenDB(dialect.Postgres, sql.OpenDB(newServerTimingConnector(connector)))
-	} else {
-		var err error
-		drv, err = entsql.Open(dialect.Postgres, dsn)
-		if err != nil {
-			return nil, nil, err
-		}
+	db, err := openGatewayPostgres(dsn, cfg.Database.PrepareRouteReads, cfg.Server.EnableServerTiming)
+	if err != nil {
+		return nil, nil, err
 	}
+	drv := entsql.OpenDB(dialect.Postgres, db)
 	applyDBPoolSettings(drv.DB(), cfg)
 
 	// 确保数据库 schema 已准备就绪。
