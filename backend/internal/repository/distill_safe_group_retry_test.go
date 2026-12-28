@@ -30,6 +30,7 @@ type groupSwitchPeer struct {
 	seq      []int
 	attempts []int64
 	stream   bool
+	model    string
 	count    int
 }
 
@@ -72,6 +73,9 @@ func (p *groupSwitchPeer) Do(req *http.Request, _ string, id int64, _ int) (*htt
 	if status == 200 && p.stream {
 		msg = "data: " + `{"type":"response.output_text.delta","delta":"complete answer","output_index":0,"content_index":0}` + "\n\n" + msg
 	}
+	if p.model != "" {
+		msg = strings.ReplaceAll(msg, "gpt-6.3-astra", p.model)
+	}
 	return &http.Response{StatusCode: status, Header: http.Header{"Content-Type": {ct}, "X-Request-Id": {fmt.Sprintf("stub-%d", p.count)}}, Body: io.NopCloser(strings.NewReader(msg)), Request: req}, nil
 }
 
@@ -83,6 +87,25 @@ func TestDistillSafeGroupSwitchAndBilling(t *testing.T) {
 	var group, key [2]int64
 	for i := range f.Secrets {
 		require.NoError(t, f.DB.QueryRowContext(t.Context(), "SELECT group_id,id FROM api_keys WHERE key=$1", f.Secrets[i]).Scan(&group[i], &key[i]))
+	}
+	// Nine gateways on three hosts. Priorities favor same-host accounts
+	// unless failover prefers a new domain. Only the last host serves Sol.
+	hosts := map[int64]int{}
+	for i := range 9 {
+		var id int64
+		host := i / 3
+		priority := 1 + host*20
+		url := fmt.Sprintf("https://gw%d.invalid:%d", host, 8443+i)
+		require.NoError(t, f.DB.QueryRowContext(t.Context(),
+			"UPDATE accounts SET credentials=jsonb_set(credentials,'{base_url}',to_jsonb($1::text)), priority=$2 WHERE name=$3 RETURNING id",
+			url, priority, fmt.Sprintf("synthetic-1-%d", i)).Scan(&id))
+		hosts[id] = host
+		models := `["gpt-6.3-astra","gpt-6.1-terra"]`
+		if host == 2 {
+			models = `["gpt-6.3-astra","gpt-6.1-terra","gpt-6.2-sol"]`
+		}
+		_, err := f.DB.ExecContext(t.Context(), "UPDATE account_groups SET priority=$1,allowed_models=$2::jsonb WHERE group_id=$3 AND account_id=$4", priority, models, group[1], id)
+		require.NoError(t, err)
 	}
 	require.NoError(t, f.Settings.SetRateLimit429CooldownSettings(t.Context(), &service.RateLimit429CooldownSettings{Enabled: true, CooldownSeconds: 10}))
 	_, err := f.DB.ExecContext(t.Context(), `INSERT INTO settings(key,value,updated_at) VALUES ($1,$2,now()),($3,$4,now()) ON CONFLICT(key) DO UPDATE SET value=EXCLUDED.value,updated_at=now()`, service.SettingKeyDistillGroupRetry, fmt.Sprintf(`{"%d":true,"%d":true}`, group[0], group[1]), service.SettingKeyOpenAIChatImageKeyModes, fmt.Sprintf(`{"%d":"failover"}`, key[1]))
@@ -99,6 +122,7 @@ func TestDistillSafeGroupSwitchAndBilling(t *testing.T) {
 	img := `{"model":"gpt-6.3-astra","stream":false,"messages":[{"role":"user","content":[{"type":"text","text":"Describe."}` + strings.Repeat(frame, 41) + `]}]}`
 	const chat = `{"model":"gpt-6.3-astra","stream":false,"messages":[{"role":"user","content":"text"}]}`
 	const responses = `{"model":"gpt-6.3-astra","stream":false,"store":false,"input":"question"}`
+	sol := strings.Replace(chat, "gpt-6.3-astra", "gpt-6.2-sol", 1)
 	type test struct {
 		name        string
 		lane        int
@@ -122,6 +146,9 @@ func TestDistillSafeGroupSwitchAndBilling(t *testing.T) {
 		{"mixed-exhaustion", 1, img, []int{502, 503, 20204}, 503, 3},
 		{"native-responses", 0, responses, []int{500, 502}, 200, 3},
 		{"gateway-responses", 1, responses, []int{500, 503}, 200, 3},
+		{"gateway-524-cross-host", 1, chat, []int{524}, 200, 2},
+		{"sol-only-one-eligible-host", 1, sol, []int{524}, 200, 2},
+		{"sol-three-different-accounts", 1, sol, []int{502, 503}, 200, 3},
 	}
 	expected := map[string]int64{}
 	for _, tc := range cases {
@@ -129,6 +156,7 @@ func TestDistillSafeGroupSwitchAndBilling(t *testing.T) {
 		p.attempts = nil
 		p.seq = tc.seq
 		p.stream = gjson.Get(tc.body, "stream").Bool()
+		p.model = gjson.Get(tc.body, "model").String()
 		p.mu.Unlock()
 		path := "/v1/chat/completions"
 		if tc.body == responses {
@@ -149,8 +177,18 @@ func TestDistillSafeGroupSwitchAndBilling(t *testing.T) {
 		t.Logf("case=%s status=%d attempts=%v", tc.name, res.StatusCode, ids)
 		require.Equalf(t, tc.want, res.StatusCode, "%s ids=%v %.200s", tc.name, ids, raw)
 		require.Len(t, ids, tc.calls, tc.name)
+		var tried []int
 		for j, aid := range ids {
 			require.NotContains(t, ids[:j], aid)
+			if tc.lane == 1 {
+				require.Contains(t, hosts, aid)
+				if tc.body == sol {
+					require.Equal(t, 2, hosts[aid], tc.name)
+				} else {
+					require.NotContains(t, tried, hosts[aid], tc.name)
+				}
+				tried = append(tried, hosts[aid])
+			}
 			var member bool
 			require.NoError(t, f.DB.QueryRowContext(t.Context(), "SELECT EXISTS(SELECT 1 FROM account_groups WHERE account_id=$1 AND group_id=$2)", aid, group[tc.lane]).Scan(&member))
 			require.True(t, member)

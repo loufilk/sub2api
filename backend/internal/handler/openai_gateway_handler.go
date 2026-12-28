@@ -1126,6 +1126,7 @@ func (h *OpenAIGatewayHandler) Responses(c *gin.Context) {
 	switchCount := 0
 	headerTimeoutRetries := 0
 	var groupRetry service.DistillGroupRetry
+	var retryDomains service.DistillRetryDomains
 	var forbiddenBudget grokForbiddenFailoverBudget
 	videoCompatSkipCount := 0
 	const maxVideoCompatSkips = 64
@@ -1242,7 +1243,7 @@ func (h *OpenAIGatewayHandler) Responses(c *gin.Context) {
 		// scheduler capability above.
 		selectionCtx, _ := compositePoolSelectionRetryContext(c.Request.Context(), poolDenials)
 		selection, scheduleDecision, err := h.gatewayService.SelectAccountWithSchedulerForCapability(
-			service.WithOpenAIConnectionCapabilityForRequest(selectionCtx, c),
+			retryDomains.SelectionContext(service.WithOpenAIConnectionCapabilityForRequest(selectionCtx, c)),
 			apiKey.GroupID,
 			previousResponseID,
 			sessionHash,
@@ -1827,6 +1828,7 @@ func (h *OpenAIGatewayHandler) Responses(c *gin.Context) {
 						return
 					}
 					switchCount++
+					retryDomains.Remember(account)
 					if groupSwitch {
 						reqLog.Info("distill_safe_group_switch", zap.Int64("account_id", account.ID), zap.Int("upstream_status", failoverErr.StatusCode), zap.Int("switch_count", switchCount))
 					}
@@ -2220,6 +2222,7 @@ func (h *OpenAIGatewayHandler) Messages(c *gin.Context) {
 	sessionHash := h.gatewayService.GenerateSessionHash(c, body)
 	promptCacheKey := h.gatewayService.ExtractSessionID(c, body)
 	sessionHash, promptCacheKey = resolveOpenAIMessagesMetadataSession(c, sessionHash, promptCacheKey, reqModel, body)
+	var retryDomains service.DistillRetryDomains
 	if h.rejectIfCyberSessionBlocked(c, apiKey, body, reqModel, cyberBlockFormatAnthropic) {
 		return
 	}
@@ -2259,7 +2262,7 @@ func (h *OpenAIGatewayHandler) Messages(c *gin.Context) {
 		c.Request = c.Request.WithContext(service.WithOpenAIForwardModel(c.Request.Context(), currentRoutingModel, false))
 		selectionCtx, _ := compositePoolSelectionRetryContext(c.Request.Context(), poolDenials)
 		selection, scheduleDecision, err := h.gatewayService.SelectAccountWithSchedulerForCapability(
-			selectionCtx,
+			retryDomains.SelectionContext(selectionCtx),
 			apiKey.GroupID,
 			"", // no previous_response_id
 			sessionHash,
@@ -2585,6 +2588,7 @@ func (h *OpenAIGatewayHandler) Messages(c *gin.Context) {
 						return
 					}
 					switchCount++
+					retryDomains.Remember(account)
 					if !failoverErr.IsGateway429(c.Request.Context()) && h.gatewayService.ShouldStopOpenAIOAuth429Failover(account, failoverErr.StatusCode, switchCount, &oauth429FailoverState) {
 						h.handleAnthropicFailoverExhausted(c, failoverErr, streamStarted)
 						return
