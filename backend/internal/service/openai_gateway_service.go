@@ -572,6 +572,7 @@ type OpenAIGatewayService struct {
 	usageLogRepo           UsageLogRepository
 	usageBillingRepo       UsageBillingRepository
 	relayHealth            relayHealth
+	oauthThrottle          oauthThrottle
 	userRepo               UserRepository
 	userSubRepo            UserSubscriptionRepository
 	cache                  GatewayCache

@@ -316,7 +316,13 @@ func (s *OpenAIGatewayService) handleOpenAIAccountUpstreamError(ctx context.Cont
 		return false
 	}
 	if statusCode == http.StatusTooManyRequests {
-		s.markOpenAIOAuth429RateLimited(stateCtx, account, headers, responseBody)
+		if s.applyOAuthThrottle(stateCtx, account, headers, responseBody) {
+			// The normal hooks still see this response. Only the legacy
+			// same-account retry window and fallback cooldown are superseded.
+			stateCtx = context.WithValue(stateCtx, oauthThrottleApplied{}, account.ID)
+		} else {
+			s.markOpenAIOAuth429RateLimited(stateCtx, account, headers, responseBody)
+		}
 	}
 	if s.rateLimitService == nil {
 		return false
@@ -408,7 +414,7 @@ func (s *OpenAIGatewayService) shouldRetryOpenAIOAuth429OnSameAccountWithRespons
 	}
 	// markOpenAIOAuth429RateLimited parks the account once the window expires.
 	// Do not accidentally create a fresh window after that transition.
-	if s.isOpenAIAccountRuntimeBlocked(account) {
+	if s.isOpenAIAccountRuntimeBlocked(account) || s.oauthThrottle.blocked(account, time.Now()) {
 		return false
 	}
 	return s.openAIOAuth429RetryWindowActive(account)
@@ -417,7 +423,7 @@ func (s *OpenAIGatewayService) shouldRetryOpenAIOAuth429OnSameAccountWithRespons
 // ShouldRetryOpenAIOAuth429 lets RateLimitService defer persistent account
 // cooldown until the gateway's same-account retry window is exhausted.
 func (s *OpenAIGatewayService) ShouldRetryOpenAIOAuth429(account *Account, headers http.Header, responseBody []byte) bool {
-	if s == nil || !isOpenAIOAuthAccount(account) || account.IsShadow() || s.isOpenAIAccountRuntimeBlocked(account) {
+	if s == nil || !isOpenAIOAuthAccount(account) || account.IsShadow() || s.isOpenAIAccountRuntimeBlocked(account) || s.oauthThrottle.blocked(account, time.Now()) {
 		return false
 	}
 	disposition, _ := classifyOpenAIOAuth429(headers, responseBody)
@@ -537,6 +543,7 @@ func (s *OpenAIGatewayService) ClearAccountSchedulingBlock(accountID int64) {
 	mu.Lock()
 	defer mu.Unlock()
 	s.openaiAccountRuntimeBlockUntil.Delete(accountID)
+	s.oauthThrottle.states.Delete(accountID)
 	s.openaiOAuth429RetryStartedAt.Delete(accountID)
 	s.openaiAccountRuntimeBlockGeneration.Store(accountID, s.openaiAccountRuntimeBlockSequence.Add(1))
 }
@@ -711,7 +718,8 @@ func (s *OpenAIGatewayService) isOpenAIAccountRequestRuntimeBlocked(account *Acc
 	if s == nil {
 		return false
 	}
-	if s.relayHealth.unavailable(account, requestedModel, time.Now()) {
+	now := time.Now()
+	if s.oauthThrottle.blocked(account, now) || s.relayHealth.unavailable(account, requestedModel, now) {
 		return true
 	}
 	if s.isExcelBPSCoolingDown(account, requestedModel) || s.isExcelBPSModelCoolingDown(account, requestedModel) {

@@ -13,38 +13,42 @@ const MaxGateway429Retries = 10
 
 type retry429Cache struct {
 	mu      sync.Mutex
-	count   int
+	policy  RateLimit429CooldownSettings
 	expires time.Time
 }
 
-func (c *retry429Cache) store(n int) {
+func (c *retry429Cache) store(policy RateLimit429CooldownSettings) {
 	c.mu.Lock()
 	defer c.mu.Unlock()
-	c.count, c.expires = n, time.Now().Add(5*time.Second)
+	c.policy, c.expires = policy, time.Now().Add(5*time.Second)
 }
 
 // Only called after a 429. Coalesce misses on this instance, and fail closed
 // for a missing or unreadable setting. A successful admin write refreshes it
 // immediately. Other gateway replicas observe it within the TTL.
 func (s *SettingService) gateway429RetryCount(ctx context.Context) int {
+	return s.gateway429Policy(ctx).RetryCount
+}
+
+func (s *SettingService) gateway429Policy(ctx context.Context) RateLimit429CooldownSettings {
 	if s == nil || s.settingRepo == nil {
-		return 0
+		return RateLimit429CooldownSettings{}
 	}
 	cache := &s.retry429
 	cache.mu.Lock()
 	defer cache.mu.Unlock()
 	if time.Now().Before(cache.expires) {
-		return cache.count
+		return cache.policy
 	}
 	read, cancel := context.WithTimeout(ctx, 250*time.Millisecond)
 	defer cancel()
 	cfg, err := s.GetRateLimit429CooldownSettings(read)
 	if err != nil || cfg == nil {
-		cache.count, cache.expires = 0, time.Now().Add(time.Second)
-		return 0
+		cache.policy, cache.expires = RateLimit429CooldownSettings{}, time.Now().Add(time.Second)
+		return cache.policy
 	}
-	cache.count, cache.expires = cfg.RetryCount, time.Now().Add(5*time.Second)
-	return cache.count
+	cache.policy, cache.expires = *cfg, time.Now().Add(5*time.Second)
+	return cache.policy
 }
 
 type gateway429Key struct{}

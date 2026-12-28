@@ -17,15 +17,16 @@ import (
 // DistillHTTPFixture uses a private migrated database and a namespaced Redis.
 // Only the model network is replaced, by the caller's loopback peer.
 type DistillHTTPFixture struct {
-	DB      *sql.DB
-	Cfg     *config.Config
-	Key     *service.APIKeyService
-	Slots   *service.ConcurrencyService
-	Cache   *service.BillingCacheService
-	Gateway *service.OpenAIGatewayService
-	Writer  *service.UsageRecordWorkerPool
-	Secrets [2]string
-	User    int64
+	DB       *sql.DB
+	Cfg      *config.Config
+	Key      *service.APIKeyService
+	Slots    *service.ConcurrencyService
+	Cache    *service.BillingCacheService
+	Gateway  *service.OpenAIGatewayService
+	Writer   *service.UsageRecordWorkerPool
+	Secrets  [2]string
+	User     int64
+	Settings *service.SettingService
 }
 
 func NewDistillHTTPFixture(t *testing.T, upstream service.HTTPUpstream) *DistillHTTPFixture {
@@ -108,5 +109,5 @@ func NewDistillHTTPFixture(t *testing.T, upstream service.HTTPUpstream) *Distill
 	gateway.SetGroupAntiDistillationService(protection)
 	t.Cleanup(gateway.StopOpenAICodexTicketHarvester)
 	t.Cleanup(gateway.CloseOpenAIWSPool)
-	return &DistillHTTPFixture{raw.db, cfg, api, slots, balance, gateway, writer, secrets, cmd.UserID}
+	return &DistillHTTPFixture{raw.db, cfg, api, slots, balance, gateway, writer, secrets, cmd.UserID, service.NewSettingService(settings, cfg)}
 }
