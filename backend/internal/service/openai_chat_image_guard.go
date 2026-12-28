@@ -3,6 +3,7 @@ package service
 import (
 	"bytes"
 	"context"
+	"encoding/json"
 	"net/http"
 	"strings"
 	"time"
@@ -11,13 +12,20 @@ import (
 )
 
 const (
-	OpenAIPrompt9900Reason    GatewayFailureReason = "image_prompt_9900"
-	OpenAIImageTransferReason GatewayFailureReason = "image_transfer_mismatch"
-	OpenAIImageMaxSwitches                         = 2
-	chatImageCheckKey                              = "__openai_chat_image_check"
+	OpenAIPrompt9900Reason      GatewayFailureReason = "image_prompt_9900"
+	OpenAIImageUnverifiedReason GatewayFailureReason = "image_input_unverified"
+	OpenAIImageTransferReason   GatewayFailureReason = "image_transfer_mismatch"
+	OpenAIImageMaxSwitches                           = 2
+	chatImageCheckKey                                = "__openai_chat_image_check"
 )
 
-type chatImagePolicy struct{ verify, shortReply bool }
+type chatImagePolicy struct {
+	verify, shortReply bool
+	// Numeric IDs from the authenticated API key, never client headers.
+	// A key may opt into direct errors on transfer mismatch ("verify")
+	// or also on known multi-frame anomalies ("strict").
+	keyModes map[int64]string
+}
 
 // One coalesced settings read per process per cache period during image
 // traffic. The admin writer invalidates the cache on the same node.
@@ -28,11 +36,18 @@ func (s *SettingService) imagePolicy(ctx context.Context) chatImagePolicy {
 	v, _ := s.chatImagePolicy.get(ctx, chatImageCheckKey, func(ctx context.Context) (chatImagePolicy, bool, error) {
 		ctx, cancel := context.WithTimeout(ctx, 300*time.Millisecond)
 		defer cancel()
-		m, err := s.settingRepo.GetMultiple(ctx, []string{SettingKeyOpenAIChatImageIntegrityEnabled, SettingKeyOpenAIPrompt9900FailoverEnabled})
+		m, err := s.settingRepo.GetMultiple(ctx, []string{SettingKeyOpenAIChatImageIntegrityEnabled, SettingKeyOpenAIPrompt9900FailoverEnabled, SettingKeyOpenAIChatImageKeyModes})
 		if err != nil {
 			return chatImagePolicy{}, true, nil
 		}
+		var modes map[int64]string
+		if raw := m[SettingKeyOpenAIChatImageKeyModes]; raw != "" {
+			if err := json.Unmarshal([]byte(raw), &modes); err != nil {
+				modes = nil // never apply a partially parsed allowlist
+			}
+		}
 		return chatImagePolicy{
+			keyModes:   modes,
 			verify:     m[SettingKeyOpenAIChatImageIntegrityEnabled] == "true",
 			shortReply: m[SettingKeyOpenAIPrompt9900FailoverEnabled] == "true",
 		}, true, nil
@@ -42,14 +57,15 @@ func (s *SettingService) imagePolicy(ctx context.Context) chatImagePolicy {
 
 type chatImageRef struct{ url, detail string }
 type chatImageCheck struct {
-	policy   chatImagePolicy
-	body     []byte
-	expected []chatImageRef
+	policy         chatImagePolicy
+	direct, strict bool
+	body           []byte
+	expected       []chatImageRef
 }
 
 // Register only on the public Chat handler, before any account-specific
 // rewrites. Indexed text requests never read settings or allocate a check.
-func (s *OpenAIGatewayService) BindChatImageChecks(c *gin.Context, env *OpenAIRequestEnvelope, body []byte) {
+func (s *OpenAIGatewayService) BindChatImageChecks(c *gin.Context, env *OpenAIRequestEnvelope, body []byte, apiKeyID int64) {
 	if s == nil || c == nil || c.Request == nil || !env.MatchesBody(body) || !env.StreamValid || !env.HasMessages || env.HasInput ||
 		env.MessagesPlainTextOnly || env.IndexedChat() && !env.chat.imageKey {
 		return
@@ -58,8 +74,12 @@ func (s *OpenAIGatewayService) BindChatImageChecks(c *gin.Context, env *OpenAIRe
 		return
 	}
 	policy := s.settingService.imagePolicy(c.Request.Context())
-	policy.shortReply = policy.shortReply && !env.Stream && env.TrimmedModel == "gpt-6.3-astra" && !env.gatewayModelNeedsFallback &&
-		!env.hasToolEntries && !env.HasConversation && !env.HasPreviousResponseID
+	astra := !env.Stream && env.TrimmedModel == "gpt-6.3-astra" && !env.gatewayModelNeedsFallback
+	standalone := astra && !env.hasToolEntries && !env.HasConversation && !env.HasPreviousResponseID
+	mode := policy.keyModes[apiKeyID]
+	direct := astra && apiKeyID > 0 && (mode == "verify" || mode == "strict")
+	policy.verify = policy.verify || direct
+	policy.shortReply = policy.shortReply && standalone
 	if !policy.verify && !policy.shortReply {
 		return
 	}
@@ -67,7 +87,10 @@ func (s *OpenAIGatewayService) BindChatImageChecks(c *gin.Context, env *OpenAIRe
 	if !ok || len(expected) == 0 {
 		return
 	}
-	c.Set(chatImageCheckKey, &chatImageCheck{policy: policy, body: body, expected: expected})
+	c.Set(chatImageCheckKey, &chatImageCheck{
+		policy: policy, body: body, expected: expected, direct: direct,
+		strict: direct && standalone && mode == "strict",
+	})
 }
 
 func chatImageString(raw []byte) string {
@@ -237,15 +260,43 @@ func verifyChatImages(c *gin.Context, account *Account, body []byte, responses b
 	return chatImageFailure(c, account, OpenAIImageTransferReason, "", "Image transfer verification failed before sending the request.")
 }
 
-// This opt-in, retrospective signal is separate from the deterministic check.
-// A count of 9,900 by itself, or a missing media token bucket, proves nothing.
-func checkChatPrompt9900(c *gin.Context, account *Account, usage *OpenAIUsage, requestID string) *UpstreamFailoverError {
-	if usage == nil || usage.InputTokens != 9900 || usage.CacheReadInputTokens != 9728 || usage.OutputTokens != 49 {
+// Match the provider-reported counts as observed. Never normalize usage for
+// billing. A token total alone, or an absent image usage field, proves nothing.
+func knownFrameReply(u *OpenAIUsage) bool {
+	switch u.InputTokens {
+	case 9900:
+		switch u.CacheReadInputTokens {
+		case 0, 2176, 5760, 5888, 9088, 9728, 9856:
+			return u.OutputTokens == 45 || u.OutputTokens == 48 || u.OutputTokens == 49 || u.OutputTokens == 50
+		}
+	case 12375:
+		switch u.CacheReadInputTokens {
+		case 0, 7200, 7360, 12160:
+			return u.OutputTokens == 61
+		}
+	case 20204, 20216:
+		switch u.CacheReadInputTokens {
+		case 0, 11755, 12016, 18547, 19853:
+			return u.OutputTokens == 92 || u.OutputTokens == 98 || u.OutputTokens == 100 || u.OutputTokens == 102
+		}
+	}
+	return false
+}
+
+func checkChatImageResponse(c *gin.Context, account *Account, usage *OpenAIUsage, requestID string) *UpstreamFailoverError {
+	if usage == nil || !knownFrameReply(usage) {
 		return nil
 	}
 	check := chatCheck(c)
-	if check == nil || !check.policy.shortReply || account == nil || c.Request == nil || c.Writer == nil || c.Writer.Written() || IsResponseCommitted(c) ||
+	if check == nil || account == nil || c.Request == nil || c.Writer == nil || c.Writer.Written() || IsResponseCommitted(c) ||
 		GetOpsCyberPolicy(c) != nil || GetOpsOpenAISafety(c) != nil || isControlledExperiment(c.Request.Context()) || OpenAIAgentRecoveryNoReplay(c.Request.Context()) {
+		return nil
+	}
+	// Keep the previous, separately configured 9900 failover policy intact.
+	// Only the targeted frame-batch workflow opts into direct retryable errors.
+	strict := check.strict && len(check.expected) >= 32
+	legacy := check.policy.shortReply && usage.InputTokens == 9900 && usage.CacheReadInputTokens == 9728 && usage.OutputTokens == 49
+	if !strict && !legacy {
 		return nil
 	}
 	entry, err := directChatRequest(c, check.body, "standard")
@@ -256,17 +307,22 @@ func checkChatPrompt9900(c *gin.Context, account *Account, usage *OpenAIUsage, r
 	if req.Stream || strings.TrimSpace(req.Model) != "gpt-6.3-astra" || len(req.Tools) != 0 || len(req.Functions) != 0 || len(req.WebSearchOptions) != 0 || len(req.FunctionCall) != 0 || len(req.ToolChoice) != 0 {
 		return nil
 	}
+	if strict {
+		return chatImageFailure(c, account, OpenAIImageUnverifiedReason, requestID, "Image input could not be verified. Please retry.")
+	}
 	return chatImageFailure(c, account, OpenAIPrompt9900Reason, requestID, "The image response matched a known anomalous usage pattern.")
 }
 
 func chatImageFailure(c *gin.Context, account *Account, reason GatewayFailureReason, requestID, message string) *UpstreamFailoverError {
 	action := NextAccountRetry
 	ctx := c.Request.Context()
-	if ctx.Err() != nil || c.Writer.Written() || IsResponseCommitted(c) || isControlledExperiment(ctx) || OpenAIAgentRecoveryNoReplay(ctx) {
+	check := chatCheck(c)
+	if reason == OpenAIImageUnverifiedReason || (reason == OpenAIImageTransferReason && check != nil && check.direct) ||
+		ctx.Err() != nil || c.Writer.Written() || IsResponseCommitted(c) || isControlledExperiment(ctx) || OpenAIAgentRecoveryNoReplay(ctx) {
 		action = NextAccountStop
 	}
 	status := 0
-	if reason == OpenAIPrompt9900Reason {
+	if reason == OpenAIPrompt9900Reason || reason == OpenAIImageUnverifiedReason {
 		status = http.StatusOK
 	}
 	appendOpsUpstreamError(c, OpsUpstreamErrorEvent{

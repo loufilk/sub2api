@@ -190,7 +190,7 @@ func (h *OpenAIGatewayHandler) ChatCompletions(c *gin.Context) {
 	sessionHash := h.gatewayService.GenerateSessionHash(c, body)
 	promptCacheKey := h.gatewayService.ExtractSessionID(c, body)
 
-	h.gatewayService.BindChatImageChecks(c, env, body)
+	h.gatewayService.BindChatImageChecks(c, env, body, apiKey.ID)
 	maxAccountSwitches := h.maxAccountSwitches
 	switchCount := 0
 	var forbiddenBudget grokForbiddenFailoverBudget
@@ -513,6 +513,18 @@ func (h *OpenAIGatewayHandler) ChatCompletions(c *gin.Context) {
 			} else {
 				var failoverErr *service.UpstreamFailoverError
 				if errors.As(err, &failoverErr) {
+					if failoverErr.Reason == service.OpenAIImageUnverifiedReason ||
+						(failoverErr.Reason == service.OpenAIImageTransferReason && failoverErr.NextAccountAction == service.NextAccountStop) {
+						// Reject the attempt before any 200 or wallet debit. The client
+						// owns retries for explicitly selected, non-streaming keys.
+						if !failoverClientGone(c) && !c.Writer.Written() && !service.IsResponseCommitted(c) {
+							reqLog.Warn("openai_chat_completions.image_rejected", zap.Int64("account_id", account.ID), zap.String("reason", string(failoverErr.Reason)))
+							c.Header("Retry-After", "3")
+							service.SetOpsUpstreamError(c, http.StatusBadGateway, failoverErr.ClientMessage, "")
+							h.handleStreamingAwareErrorWithCode(c, http.StatusBadGateway, "upstream_error", string(failoverErr.Reason), failoverErr.ClientMessage, streamStarted, false)
+						}
+						return
+					}
 					if failoverErr.Reason == service.OpenAIPrompt9900Reason || failoverErr.Reason == service.OpenAIImageTransferReason {
 						imageRejections++
 						maxAccountSwitches = min(maxAccountSwitches, switchCount+service.OpenAIImageMaxSwitches)

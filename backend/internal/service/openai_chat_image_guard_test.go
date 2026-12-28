@@ -24,13 +24,14 @@ import (
 type imageCheckSettings struct {
 	SettingRepository
 	integrity, shortReply bool
+	modes                 string
 	err                   error
 	reads                 atomic.Int64
 }
 
 func (f *imageCheckSettings) GetMultiple(_ context.Context, keys []string) (map[string]string, error) {
 	f.reads.Add(1)
-	return map[string]string{SettingKeyOpenAIChatImageIntegrityEnabled: fmt.Sprint(f.integrity), SettingKeyOpenAIPrompt9900FailoverEnabled: fmt.Sprint(f.shortReply)}, f.err
+	return map[string]string{SettingKeyOpenAIChatImageIntegrityEnabled: fmt.Sprint(f.integrity), SettingKeyOpenAIPrompt9900FailoverEnabled: fmt.Sprint(f.shortReply), SettingKeyOpenAIChatImageKeyModes: f.modes}, f.err
 }
 func imageGuardGateway(r *imageCheckSettings) *OpenAIGatewayService {
 	return &OpenAIGatewayService{settingService: NewSettingService(r, nil), cfg: structuredInputRetryTestConfig()}
@@ -47,7 +48,7 @@ func bindImageCheck(t testing.TB, svc *OpenAIGatewayService, body []byte) (*gin.
 	c, _ := gin.CreateTestContext(out)
 	c.Request = httptest.NewRequest("POST", "/v1/chat/completions", bytes.NewReader(body))
 	SetOpenAIRequestEnvelope(c, env)
-	svc.BindChatImageChecks(c, env, body)
+	svc.BindChatImageChecks(c, env, body, 71)
 	return c, out
 }
 
@@ -162,7 +163,7 @@ func TestPrompt9900Boundaries(t *testing.T) {
 			svc := imageGuardGateway(f)
 			c, w := bindImageCheck(t, svc, imageGuardRequest(tc.frames, tc.extra))
 			usage := &OpenAIUsage{InputTokens: tc.prompt, CacheReadInputTokens: tc.cache, OutputTokens: tc.out}
-			rejected := checkChatPrompt9900(c, a, usage, "req")
+			rejected := checkChatImageResponse(c, a, usage, "req")
 			require.Equal(t, tc.reject, rejected != nil)
 			if rejected != nil {
 				require.Equal(t, OpenAIPrompt9900Reason, rejected.Reason)
@@ -181,17 +182,101 @@ func TestPrompt9900SkipAfterCommitAndCancellation(t *testing.T) {
 	usage := &OpenAIUsage{InputTokens: 9900, CacheReadInputTokens: 9728, OutputTokens: 49}
 	c, _ := bindImageCheck(t, svc, imageGuardRequest(41, ""))
 	MarkResponseCommitted(c)
-	require.Nil(t, checkChatPrompt9900(c, a, usage, ""))
+	require.Nil(t, checkChatImageResponse(c, a, usage, ""))
 	c, _ = bindImageCheck(t, svc, imageGuardRequest(41, ""))
 	_, _ = c.Writer.WriteString("started")
-	require.Nil(t, checkChatPrompt9900(c, a, usage, ""))
+	require.Nil(t, checkChatImageResponse(c, a, usage, ""))
 	c, _ = bindImageCheck(t, svc, imageGuardRequest(41, ""))
 	ctx, cancel := context.WithCancel(c.Request.Context())
 	cancel()
 	c.Request = c.Request.WithContext(ctx)
-	for _, err := range []*UpstreamFailoverError{checkChatPrompt9900(c, a, usage, ""), verifyChatImages(c, a, []byte(`{"input":[]}`), true)} {
+	for _, err := range []*UpstreamFailoverError{checkChatImageResponse(c, a, usage, ""), verifyChatImages(c, a, []byte(`{"input":[]}`), true)} {
 		require.NotNil(t, err)
 		require.False(t, err.ShouldRetryNextAccount())
+	}
+}
+
+func TestChatImageDirectKeyBoundaries(t *testing.T) {
+	const strict = `{"71":"strict"}`
+	a := &Account{ID: 3, Platform: PlatformOpenAI}
+	for _, tc := range []struct {
+		name                  string
+		cfg                   string
+		n, prompt, cache, out int
+		extra                 string
+		block                 bool
+	}{
+		{"dominant", strict, 41, 20204, 19853, 100, "", true},
+		{"second cache", strict, 41, 20204, 11755, 100, "", true},
+		{"cold", strict, 41, 20204, 0, 100, "", true},
+		{"alt cache", strict, 41, 20204, 12016, 100, "", true},
+		{"alt out", strict, 41, 20204, 19853, 92, "", true},
+		{"old", strict, 41, 9900, 5760, 49, "", true},
+		{"old dominant", strict, 41, 9900, 9728, 49, "", true},
+		{"historical one", strict, 41, 12375, 12160, 61, "", true},
+		{"historical two", strict, 41, 20216, 19853, 100, "", true},
+		{"smaller batch", strict, 32, 20204, 19853, 98, "", true},
+		{"few", strict, 2, 20204, 19853, 100, "", false},
+		{"text", strict, 0, 20204, 19853, 100, "", false},
+		{"different key", `{"72":"strict"}`, 41, 20204, 19853, 100, "", false},
+		{"bad modes", `{"71":"strict","72":2}`, 41, 20204, 19853, 100, "", false},
+		{"typo", `{"71":"STRIC"}`, 41, 20204, 19853, 100, "", false},
+		{"verify only", `{"71":"verify"}`, 41, 20204, 19853, 100, "", false},
+		{"off", "", 41, 20204, 19853, 100, "", false},
+		{"other signature", strict, 41, 9900, 9897, 3771, "", false},
+		{"proper response", strict, 41, 20204, 19853, 501, "", false},
+		{"unexpected cache", strict, 41, 20204, 19901, 100, "", false},
+		{"proper input", strict, 41, 32246, 19853, 100, "", false},
+		{"stream", strict, 41, 20204, 19853, 100, `,"stream":true`, false},
+		{"tools", strict, 41, 20204, 19853, 100, `,"tools":[{"type":"function"}]`, false},
+		{"functions", strict, 41, 20204, 19853, 100, `,"functions":[{"name":"go"}]`, false},
+		{"continuation", strict, 41, 20204, 19853, 100, `,"previous_response_id":"abc"`, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			svc := imageGuardGateway(&imageCheckSettings{integrity: true, modes: tc.cfg})
+			c, w := bindImageCheck(t, svc, imageGuardRequest(tc.n, tc.extra))
+			u := &OpenAIUsage{InputTokens: tc.prompt, CacheReadInputTokens: tc.cache, OutputTokens: tc.out}
+			r := checkChatImageResponse(c, a, u, "fixture")
+			require.Equal(t, tc.block, r != nil)
+			if r != nil {
+				require.Equal(t, OpenAIImageUnverifiedReason, r.Reason)
+				require.False(t, r.ShouldRetryNextAccount())
+				require.Empty(t, r.ResponseBody)
+				require.False(t, r.ShouldReportAccountScheduleFailure())
+			}
+			require.False(t, c.Writer.Written())
+			require.Empty(t, w.Body.String())
+		})
+	}
+}
+func TestChatImageDirectTransferAndRawResponse(t *testing.T) {
+	for _, mode := range []string{"strict", "verify"} {
+		svc := imageGuardGateway(&imageCheckSettings{modes: fmt.Sprintf(`{"71":"%s"}`, mode)})
+		body := imageGuardRequest(41, "")
+		c, w := bindImageCheck(t, svc, body)
+		account := structuredInputRetryTestAccount()
+		r := verifyChatImages(c, account, []byte(`{"input":[]}`), true)
+		require.NotNil(t, r)
+		require.Equal(t, OpenAIImageTransferReason, r.Reason)
+		require.False(t, r.ShouldRetryNextAccount())
+		require.False(t, c.Writer.Written())
+		c, w = bindImageCheck(t, svc, body)
+		const m = "gpt-6.3-astra"
+		const raw = `{"model":"gpt-6.3-astra","choices":[{"message":{"role":"assistant","content":"sentinel"}}],"usage":{"prompt_tokens":20204,"completion_tokens":100,"prompt_tokens_details":{"cached_tokens":19853}}}`
+		resp := &http.Response{Body: io.NopCloser(strings.NewReader(raw)), StatusCode: 200, Header: http.Header{}}
+		res, err := svc.bufferRawChatCompletions(c, resp, account, m, m, m, nil, nil, time.Now())
+		if mode == "strict" {
+			var rejected *UpstreamFailoverError
+			require.ErrorAs(t, err, &rejected)
+			require.Equal(t, OpenAIImageUnverifiedReason, rejected.Reason)
+			require.Nil(t, res)
+			require.False(t, c.Writer.Written())
+			require.Empty(t, w.Body.String())
+		} else {
+			require.NoError(t, err)
+			require.NotNil(t, res)
+			require.Contains(t, w.Body.String(), "sentinel")
+		}
 	}
 }
 

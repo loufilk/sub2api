@@ -46,7 +46,7 @@ func BenchmarkChatImageRelay(b *testing.B) {
 				c.Request = httptest.NewRequest("POST", "/v1/chat/completions", bytes.NewReader(body)).WithContext(ctx)
 				c.Set("api_key", &APIKey{GroupID: &fixture.group.ID, AllowLongContext: true})
 				SetOpenAIRequestEnvelope(c, env)
-				checks.BindChatImageChecks(c, env, body)
+				checks.BindChatImageChecks(c, env, body, 1)
 				if (chatCheck(c) != nil) != tc.enabled {
 					b.Fatal("image guard not exercised")
 				}
@@ -72,7 +72,7 @@ func BenchmarkChatTextGuardSkip(b *testing.B) {
 	c.Request = httptest.NewRequest("POST", "/v1/chat/completions", nil)
 	b.ReportAllocs()
 	for b.Loop() {
-		svc.BindChatImageChecks(c, env, body)
+		svc.BindChatImageChecks(c, env, body, 1)
 	}
 	if f.reads.Load() != 0 || chatCheck(c) != nil {
 		b.Fatal("looked up image settings for text")

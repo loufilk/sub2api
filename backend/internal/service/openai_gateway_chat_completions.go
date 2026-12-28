@@ -1094,8 +1094,8 @@ func (s *OpenAIGatewayService) handleChatBufferedStreamingResponse(
 	acc.SupplementResponseOutput(finalResponse)
 
 	chatResp := apicompat.ResponsesToChatCompletions(finalResponse, originalModel)
-	if chatResp.Usage != nil && chatResp.Usage.PromptTokens == 9900 {
-		if rejected := checkChatPrompt9900(c, account, &usage, requestID); rejected != nil {
+	if chatResp.Usage != nil {
+		if rejected := checkChatImageResponse(c, account, &usage, requestID); rejected != nil {
 			return nil, rejected
 		}
 	}
