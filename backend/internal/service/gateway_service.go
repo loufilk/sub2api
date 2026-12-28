@@ -884,6 +884,10 @@ type GatewayFailureReason string
 // source-compatible and preserves their legacy retry-next-account behavior.
 type UpstreamFailoverError struct {
 	openaiWSExplicitAccountRejection bool
+	// Only set on a complete non-2xx HTTP response, never synthesized from
+	// a timeout, a partial read or a failed event inside a 200 stream.
+	distillHTTPRejection bool
+	distillOAuthAffinity bool
 	// QuotaRejectedBeforeExecution is set after any provisional tool receipts are restored.
 	QuotaRejectedBeforeExecution bool
 	StatusCode                   int
