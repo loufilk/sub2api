@@ -5,7 +5,9 @@ description: Manage Sub2API admin APIs for accounts, redeem codes, groups, proxi
 
 # Sub2API Admin
 
-Use the bundled CLI instead of ad hoc `curl`. Run examples from this skill directory.
+Keep the primary checkout (`~/sub2api`) read-only on `main`. For each development task, create a separate worktree and task branch from the intended remote base. Regular pull requests still target `production`. Target `main` only with explicit approval and keep its changes separate from `production`.
+
+Use the bundled CLI instead of ad hoc `curl`. Run examples from this skill directory in the task worktree.
 
 ```bash
 export SUB2API_BASE_URL='https://your-sub2api-host'
@@ -44,6 +46,6 @@ node scripts/sub2api-admin.js tls-profiles list
 
 - Authentication uses `x-api-key` from `SUB2API_ADMIN_API_KEY` first, then falls back to `Authorization: Bearer <jwt>` from `SUB2API_JWT`.
 - If the API returns `INVALID_ADMIN_KEY`, ask the user to regenerate the admin API key. If using JWT, log in as an admin user and copy the `access_token` from `POST /api/v1/auth/login`.
-- `accounts export` includes credentials and tokens. Prefer `--file` and avoid printing exports in chat.
+- `accounts export` includes credentials and tokens. Use `--file` with a new file under `~/config/sub2api/`, the private directory for project credentials and exports. Set the directory mode to `0700` and create files with mode `0600`. Keep secrets out of worktrees, logs and chat. Remove temporary exports after use.
 - Redeem code create/redeem commands should use `--idempotency-key` for payment or recharge workflows.
 - For uncertain or newly added backend APIs, use `api <METHOD> <admin-path>` after a read-only check.
