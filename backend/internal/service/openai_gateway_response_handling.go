@@ -1643,7 +1643,6 @@ func (s *OpenAIGatewayService) parseSSEUsageBytesWithType(data []byte, eventType
 	if usage == nil || len(data) == 0 || bytes.Equal(bytes.TrimSpace(data), []byte("[DONE]")) {
 		return
 	}
-	terminalType := effectiveOpenAISSEEventType(data, eventType)
 	usage.CacheReadKnown = false
 	// Usage is absent from nearly every delta event. Avoid full JSON validation
 	// and four gjson path scans on that hot path while retaining progressive
@@ -1656,6 +1655,7 @@ func (s *OpenAIGatewayService) parseSSEUsageBytesWithType(data []byte, eventType
 		return
 	}
 	mergeOpenAIProtectionUsageEvidence(*usage, &parsedUsage)
+	terminalType := effectiveOpenAISSEEventType(data, eventType)
 	if openAIStreamEventTypeIsTerminal(terminalType) {
 		if terminalType != "response.completed" && terminalType != "response.done" {
 			parsedUsage.CacheReadKnown = false

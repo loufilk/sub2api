@@ -175,6 +175,10 @@ func openAICompatEventItem(payload []byte) (apicompat.ResponsesOutput, bool) {
 func (o *openAICompatOutputSlots) slot(payload []byte, kind, id, callID string, done, create bool) *openAICompatOutputSlot {
 	index := gjson.GetBytes(payload, "output_index")
 	added := strings.TrimSpace(gjson.GetBytes(payload, "type").String()) == "response.output_item.added"
+	return o.slotForIndex(index, added, kind, id, callID, done, create)
+}
+
+func (o *openAICompatOutputSlots) slotForIndex(index gjson.Result, added bool, kind, id, callID string, done, create bool) *openAICompatOutputSlot {
 	matches := func(slot *openAICompatOutputSlot) bool {
 		if slot.itemType == "" || slot.itemType == kind {
 			return true

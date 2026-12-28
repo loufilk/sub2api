@@ -2,16 +2,11 @@ package apicompat
 
 import (
 	"bytes"
-	"encoding/binary"
 	"encoding/json"
-	"math/bits"
 	"unicode/utf8"
-)
 
-func chatTextSpecial(w uint64) uint64 {
-	return rawStringSpecial(w) | ((w ^ ('<' * chatOnes)) - chatOnes) |
-		((w ^ ('>' * chatOnes)) - chatOnes) | ((w ^ ('&' * chatOnes)) - chatOnes)
-}
+	"github.com/Wei-Shaw/sub2api/internal/pkg/jsonspan"
+)
 
 // chatTextToken accepts one string prefix only when decoding and re-marshaling
 // would preserve the bytes inside it (apart from raw HTML characters). We never
@@ -22,28 +17,15 @@ func chatTextToken(src []byte) (token []byte, html bool) {
 		return nil, false
 	}
 	for i := 1; i < len(src); i++ {
-		for len(src)-i >= 32 {
-			block := src[i:][:32]
-			mask := chatTextSpecial(binary.LittleEndian.Uint64(block)) |
-				chatTextSpecial(binary.LittleEndian.Uint64(block[8:])) |
-				chatTextSpecial(binary.LittleEndian.Uint64(block[16:])) |
-				chatTextSpecial(binary.LittleEndian.Uint64(block[24:]))
-			if mask&chatHigh != 0 {
+		if src[i] < utf8.RuneSelf && len(src)-i >= 16 {
+			if html {
+				i += jsonspan.Plain(src[i:])
+			} else {
+				i += jsonspan.Encoded(src[i:])
+			}
+			if i == len(src) {
 				break
 			}
-			i += 32
-		}
-		if len(src)-i == 0 {
-			break
-		}
-		if len(src)-i >= 8 {
-			mask := chatTextSpecial(binary.LittleEndian.Uint64(src[i:]))
-			n := bits.TrailingZeros64(mask&chatHigh) / 8
-			if n == 8 {
-				i += 7
-				continue
-			}
-			i += n
 		}
 		switch c := src[i]; c {
 		case '"':
@@ -99,51 +81,129 @@ func appendChatTextToken(dst, token []byte, html bool) []byte {
 
 func trimChatSpace(v []byte) []byte { return bytes.TrimLeft(v, " \t\r\n") }
 
-// Accept exactly {"type":"text","text":...} in either field order. Any
-// extra key (including a cache directive), duplicate, extension or non-text
-// part sends the entire message back through the typed converter.
-func plainChatPart(raw []byte) (token []byte, html bool, rest []byte) {
+// Keep each URL paired with its optional detail without copying the image.
+// Both tokens borrow the request bytes and have independent escaping needs.
+type chatWirePart struct {
+	token, detail           []byte
+	html, detailHTML, image bool
+}
+
+// Only borrow complete, unescaped URLs. Shapes needing normalization use
+// the typed path. A nil remainder signals that the whole part must fall back.
+func (p *chatWirePart) readImage(raw []byte) []byte {
 	if len(raw) == 0 || raw[0] != '{' {
-		return nil, false, nil
+		return nil
 	}
 	raw = trimChatSpace(raw[1:])
-	haveType := false
 	for i := 0; i < 2; i++ {
-		if len(raw) < 6 || raw[0] != '"' || raw[5] != '"' {
-			return nil, false, nil
+		key, _ := chatTextToken(raw)
+		if key == nil {
+			return nil
 		}
-		key := raw[1:5]
-		raw = trimChatSpace(raw[6:])
+		raw = trimChatSpace(raw[len(key):])
 		if len(raw) == 0 || raw[0] != ':' {
-			return nil, false, nil
+			return nil
 		}
 		raw = trimChatSpace(raw[1:])
+		v, h := chatTextToken(raw)
+		if v == nil {
+			return nil
+		}
 		switch string(key) {
-		case "type":
-			if haveType || !bytes.HasPrefix(raw, []byte("\"text\"")) {
-				return nil, false, nil
+		case "\"url\"":
+			if p.token != nil || len(v) <= 2 || bytes.IndexByte(v, '\\') >= 0 {
+				return nil
 			}
-			raw = raw[6:]
-			haveType = true
-		case "text":
-			if token != nil {
-				return nil, false, nil
+			if isEmptyBase64DataURI(v[1 : len(v)-1]) {
+				return nil
 			}
-			token, html = chatTextToken(raw)
-			if len(token) <= 2 {
-				return nil, false, nil
+			p.token, p.html = v, h
+		case "\"detail\"":
+			if p.detail != nil {
+				return nil
 			}
-			raw = raw[len(token):]
+			p.detail, p.detailHTML = v, h
 		default:
-			return nil, false, nil
+			return nil
+		}
+		raw = trimChatSpace(raw[len(v):])
+		if len(raw) == 0 {
+			return nil
+		}
+		if raw[0] == '}' {
+			return trimChatSpace(raw[1:])
+		}
+		if raw[0] != ',' {
+			return nil
+		}
+		raw = trimChatSpace(raw[1:])
+	}
+	return nil
+}
+
+// The discriminator and payload must agree. Unknown, duplicate or extra
+// members (including cache directives) require the full typed converter.
+func plainChatPart(raw []byte, allowImage bool) (part chatWirePart, rest []byte) {
+	if len(raw) == 0 || raw[0] != '{' {
+		return
+	}
+	raw = trimChatSpace(raw[1:])
+	kind := ""
+	for i := 0; i < 2; i++ {
+		k, _ := chatTextToken(raw)
+		if k == nil {
+			return
+		}
+		raw = trimChatSpace(raw[len(k):])
+		if len(raw) == 0 || raw[0] != ':' {
+			return
+		}
+		raw = trimChatSpace(raw[1:])
+		switch string(k) {
+		case "\"type\"":
+			if kind != "" {
+				return
+			}
+			if bytes.HasPrefix(raw, []byte("\"text\"")) {
+				kind = "text"
+				raw = raw[6:]
+			} else if allowImage && bytes.HasPrefix(raw, []byte("\"image_url\"")) {
+				kind = "image_url"
+				raw = raw[11:]
+			} else {
+				return
+			}
+		case "\"text\"":
+			if part.token != nil {
+				return
+			}
+			part.token, part.html = chatTextToken(raw)
+			if len(part.token) <= 2 {
+				return
+			}
+			raw = raw[len(part.token):]
+		case "\"image_url\"":
+			if !allowImage || part.token != nil {
+				return
+			}
+			part.image = true
+			raw = part.readImage(raw)
+			if raw == nil || part.token == nil {
+				return
+			}
+		default:
+			return
 		}
 		raw = trimChatSpace(raw)
 		if len(raw) == 0 || (i == 0 && raw[0] != ',') || (i == 1 && raw[0] != '}') {
-			return nil, false, nil
+			return
 		}
 		raw = trimChatSpace(raw[1:])
 	}
-	return token, html, raw
+	if kind != "" && part.token != nil && part.image == (kind == "image_url") {
+		rest = raw
+	}
+	return
 }
 
 // appendPlainChatMessage writes only the common shapes. On false the caller
@@ -179,23 +239,31 @@ func appendPlainChatMessage(dst []byte, m ChatMessage) ([]byte, bool) {
 		}
 		raw = trimChatSpace(raw[1:])
 		for count := 0; ; count++ {
-			tok, html, next := plainChatPart(raw)
-			if tok == nil || len(next) == 0 {
+			part, next := plainChatPart(raw, !assistant)
+			if part.token == nil || len(next) == 0 {
 				return nil, false
 			}
 			if assistant {
 				// The typed conversion concatenates output text without a separator.
 				if count > 0 {
 					dst = dst[:len(dst)-1]
-					tok = tok[1:]
+					part.token = part.token[1:]
 				}
-				dst = appendChatTextToken(dst, tok, html)
+				dst = appendChatTextToken(dst, part.token, part.html)
 			} else {
 				if count > 0 {
 					dst = append(dst, ',')
 				}
-				dst = append(dst, "{\"type\":\"input_text\",\"text\":"...)
-				dst = appendChatTextToken(dst, tok, html)
+				if part.image {
+					dst = append(dst, "{\"type\":\"input_image\",\"image_url\":"...)
+				} else {
+					dst = append(dst, "{\"type\":\"input_text\",\"text\":"...)
+				}
+				dst = appendChatTextToken(dst, part.token, part.html)
+				if len(part.detail) > 2 { // Match omitempty for the JSON string "".
+					dst = append(dst, `,"detail":`...)
+					dst = appendChatTextToken(dst, part.detail, part.detailHTML)
+				}
 				dst = append(dst, '}')
 			}
 			if next[0] == ']' && len(trimChatSpace(next[1:])) == 0 {

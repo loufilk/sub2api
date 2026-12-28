@@ -33,6 +33,7 @@ func b64BackfillImageResponse(status int, contentType string, payload []byte) *h
 
 func b64BackfillAccount(enabled bool) *Account {
 	account := &Account{
+		Status: StatusActive, Schedulable: true,
 		ID:       7,
 		Name:     "openai-apikey",
 		Platform: PlatformOpenAI,

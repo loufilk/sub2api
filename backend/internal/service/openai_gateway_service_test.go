@@ -4202,3 +4202,18 @@ func TestHandleCompatErrorResponseCyberPolicyEarlyReturn(t *testing.T) {
 	require.NotContains(t, gotMsg, "Upstream request failed")
 	require.NotNil(t, GetOpsCyberPolicy(c))
 }
+
+func explicitOpenAISessionID(c *gin.Context, body []byte) string {
+	if c == nil {
+		return ""
+	}
+
+	sessionID := explicitOpenAIHeaderSessionID(c)
+	if e := OpenAIRequestEnvelopeFromGin(c, body); sessionID == "" && e != nil && !e.hasResponse {
+		return e.PromptCacheKey
+	}
+	if sessionID == "" && len(body) > 0 {
+		sessionID = strings.TrimSpace(openAIRequestPayloadView(body).Get("prompt_cache_key").String())
+	}
+	return sessionID
+}

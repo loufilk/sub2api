@@ -822,3 +822,83 @@ func TestQueryUsageShadowResolve_EndToEnd(t *testing.T) {
 	require.Equal(t, "org-e2e-parent", capturedAccountID,
 		"upstream should receive parent's chatgpt-account-id; got: %s", capturedAccountID)
 }
+
+// buildCodexSparkWindowExtraUpdates extracts Codex Spark usage windows from the
+// /wham/usage response body's additional_rate_limits, matching the entry with
+// MeteredFeature == "codex_bengalfox". It produces plain codex_* keys (NOT the
+// Method-Z "codex_spark_" prefix) so that a spark shadow account's extra map
+// is populated with the same key names used by the scheduling / frontend layers.
+// Returns nil when no codex_bengalfox entry is present or when the RateLimit
+// yields no window data.
+func buildCodexSparkWindowExtraUpdates(usage *OpenAIQuotaUsage, now time.Time) map[string]any {
+	if usage == nil {
+		return nil
+	}
+	var spark *OpenAIRateLimit
+	for i := range usage.AdditionalRateLimits {
+		a := usage.AdditionalRateLimits[i]
+		if a.MeteredFeature == "codex_bengalfox" {
+			spark = a.RateLimit
+			break
+		}
+	}
+	if spark == nil {
+		return nil
+	}
+
+	// Reuse OpenAICodexUsageSnapshot / Normalize to map primary/secondary windows
+	// to canonical 5h/7d buckets (same logic as probeOpenAICodexSnapshot).
+	snap := &OpenAICodexUsageSnapshot{}
+	if w := spark.PrimaryWindow; w != nil {
+		p := w.UsedPercent
+		snap.PrimaryUsedPercent = &p
+		ra := int(w.ResetAfterSeconds)
+		snap.PrimaryResetAfterSeconds = &ra
+		wm := int(w.LimitWindowSeconds / 60)
+		snap.PrimaryWindowMinutes = &wm
+	}
+	if w := spark.SecondaryWindow; w != nil {
+		p := w.UsedPercent
+		snap.SecondaryUsedPercent = &p
+		ra := int(w.ResetAfterSeconds)
+		snap.SecondaryResetAfterSeconds = &ra
+		wm := int(w.LimitWindowSeconds / 60)
+		snap.SecondaryWindowMinutes = &wm
+	}
+
+	normalized := snap.Normalize()
+	if normalized == nil {
+		return nil
+	}
+
+	updates := make(map[string]any)
+	if normalized.Used5hPercent != nil {
+		updates["codex_5h_used_percent"] = *normalized.Used5hPercent
+	}
+	if normalized.Reset5hSeconds != nil {
+		updates["codex_5h_reset_after_seconds"] = *normalized.Reset5hSeconds
+	}
+	if normalized.Window5hMinutes != nil {
+		updates["codex_5h_window_minutes"] = *normalized.Window5hMinutes
+	}
+	if normalized.Used7dPercent != nil {
+		updates["codex_7d_used_percent"] = *normalized.Used7dPercent
+	}
+	if normalized.Reset7dSeconds != nil {
+		updates["codex_7d_reset_after_seconds"] = *normalized.Reset7dSeconds
+	}
+	if normalized.Window7dMinutes != nil {
+		updates["codex_7d_window_minutes"] = *normalized.Window7dMinutes
+	}
+	if r := codexResetAtRFC3339(now, normalized.Reset5hSeconds); r != nil {
+		updates["codex_5h_reset_at"] = *r
+	}
+	if r := codexResetAtRFC3339(now, normalized.Reset7dSeconds); r != nil {
+		updates["codex_7d_reset_at"] = *r
+	}
+	if len(updates) == 0 {
+		return nil
+	}
+	updates["codex_usage_updated_at"] = now.Format(time.RFC3339)
+	return updates
+}

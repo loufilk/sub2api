@@ -212,10 +212,20 @@ func readRequestBodyChunksWithBudget(ctx context.Context, reader io.Reader, init
 	total := 0
 	for {
 		chunkCapacity := capacity
-		if remaining := contentLength - int64(total); remaining >= 0 && remaining < int64(chunkCapacity) {
+		remaining := contentLength - int64(total)
+		if remaining >= 0 && remaining < int64(chunkCapacity) {
 			chunkCapacity = int(remaining) + 1
 		}
-		if err := reserveRequestBodyMemory(ctx, int64(chunkCapacity)); err != nil {
+		// After at least one full MiB has arrived, read the final partial
+		// chunk straight into the assembled body. Speculation is still
+		// bounded to one chunk. A separate EOF probe catches understated
+		// lengths and MaxBytesReader errors, including at an exact boundary.
+		joinTail := total >= requestBodyReadMaxInitCap && remaining > 0 &&
+			remaining < int64(capacity) && contentLength <= 8<<20 &&
+			reserveRequestBodyMemory(ctx, contentLength) == nil
+		if joinTail {
+			chunkCapacity = int(contentLength)
+		} else if err := reserveRequestBodyMemory(ctx, int64(chunkCapacity)); err != nil {
 			return requestBodyBuffer{}, err
 		}
 		reserved += int64(chunkCapacity)
@@ -227,6 +237,17 @@ func readRequestBodyChunksWithBudget(ctx context.Context, reader io.Reader, init
 			chunk = make([]byte, chunkCapacity)
 		}
 		n := 0
+		if joinTail {
+			for _, part := range chunks {
+				n += copy(chunk[n:], part)
+			}
+			for _, part := range borrowed {
+				requestBodyChunkPool.Put(part)
+			}
+			borrowed, chunks, total = nil, nil, 0
+			releaseRequestBodyMemory(ctx, reserved-contentLength)
+			reserved = contentLength
+		}
 		var err error
 		for n < len(chunk) && err == nil {
 			if err := ctx.Err(); err != nil {

@@ -141,6 +141,11 @@ func (in inflightInput) estimate() service.InflightEstimateRequest {
 
 func reserveTokenInflightBalance(c *gin.Context, billing *service.BillingCacheService, estimator inflightReservationEstimator,
 	apiKey *service.APIKey, subscription *service.UserSubscription, model string, body []byte) (func(), error) {
+	if n, ok := service.OpenAIRequestEnvelopeFromGin(c, body).ChatMaxOutputTokens(); ok {
+		return reserveInflightBalance(c, billing, estimator, apiKey, subscription, service.InflightEstimateRequest{
+			Model: model, Kind: service.InflightEstimateToken, BodyBytes: len(body), MaxTokens: n,
+		})
+	}
 	return inflightInput{
 		InflightEstimateRequest: service.InflightEstimateRequest{Model: model, Kind: service.InflightEstimateToken},
 		tokenBody:               body,

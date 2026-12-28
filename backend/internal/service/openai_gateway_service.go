@@ -17,7 +17,6 @@ import (
 	"time"
 
 	"github.com/Wei-Shaw/sub2api/internal/config"
-	"github.com/Wei-Shaw/sub2api/internal/pkg/ctxkey"
 	"github.com/Wei-Shaw/sub2api/internal/pkg/ip"
 	"github.com/Wei-Shaw/sub2api/internal/pkg/logger"
 	"github.com/Wei-Shaw/sub2api/internal/pkg/openai"
@@ -386,26 +385,6 @@ type OpenAIForwardResult struct {
 
 const maxOpenAIQueueWait = time.Hour
 
-// openAIQueueWait returns the wait between request arrival and the start of the
-// upstream forward attempt, plus whether an ingress clock was actually present.
-// The logger middleware stores request arrival in ctxkey.RequestStartTime;
-// callers that do not have it (tests, internal jobs) report unmeasured rather
-// than guessing a zero.
-func openAIQueueWait(ctx context.Context, forwardStart time.Time) (time.Duration, bool) {
-	if ctx == nil || forwardStart.IsZero() {
-		return 0, false
-	}
-	requestStart, ok := ctx.Value(ctxkey.RequestStartTime).(time.Time)
-	if !ok || requestStart.IsZero() || forwardStart.Before(requestStart) {
-		return 0, false
-	}
-	wait := forwardStart.Sub(requestStart)
-	if wait > maxOpenAIQueueWait {
-		wait = maxOpenAIQueueWait
-	}
-	return wait, true
-}
-
 // SucceededForScheduling reports whether this result is an upstream success
 // that may clear model-scoped transient state. The zero value remains a success
 // for existing non-WS callers.
@@ -593,6 +572,7 @@ type OpenAIGatewayService struct {
 	usageLogRepo           UsageLogRepository
 	usageBillingRepo       UsageBillingRepository
 	relayHealth            relayHealth
+	oauthThrottle          oauthThrottle
 	userRepo               UserRepository
 	userSubRepo            UserSubscriptionRepository
 	cache                  GatewayCache

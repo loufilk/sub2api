@@ -477,6 +477,7 @@ type ResponsesContentPart struct {
 	Text                  string                 `json:"text,omitempty"`
 	Refusal               string                 `json:"refusal,omitempty"`   // type=refusal
 	ImageURL              string                 `json:"image_url,omitempty"` // data URI for input_image
+	Detail                string                 `json:"detail,omitempty"`    // Per-image detail, omitted when unspecified.
 	AudioURL              string                 `json:"audio_url,omitempty"`
 	Annotations           []ResponsesAnnotation  `json:"annotations,omitempty"`
 

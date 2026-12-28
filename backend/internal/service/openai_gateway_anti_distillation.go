@@ -25,8 +25,10 @@ func (s *OpenAIGatewayService) ObserveGroupAntiDistillationUsage(ctx context.Con
 	if ctx == nil {
 		ctx = context.Background()
 	}
-	if result.Stream || (result.OpenAIWSMode && groupAntiDistillationModel(ctx) == "") || gjson.GetBytes(requestBody, "stream").Bool() || !openAIGroupAntiDistillationUsageEligible(result) || !gjson.ValidBytes(requestBody) ||
-		openAIGroupAntiDistillationRequestHasOpaqueHistory(requestBody) || openAIGroupAntiDistillationRequestHasMedia(requestBody) {
+	if result.Stream || (result.OpenAIWSMode && groupAntiDistillationModel(ctx) == "") || !openAIGroupAntiDistillationUsageEligible(result) {
+		return
+	}
+	if !eligibleChatProtectionBody(ctx, requestBody) {
 		return
 	}
 	if startedAt.IsZero() {
@@ -48,6 +50,22 @@ func (s *OpenAIGatewayService) ObserveGroupAntiDistillationUsage(ctx context.Con
 		model = result.Model
 	}
 	s.groupAntiDistillation.Observe(sampleCtx, key, model, result.antiDistillationRequestID, result.Usage.CacheReadInputTokens)
+}
+
+// For unambiguous Chat bodies the envelope already walked the same content
+// and output fields. Keep the general classifiers for all other input.
+func eligibleChatProtectionBody(ctx context.Context, body []byte) bool {
+	e := OpenAIRequestEnvelopeFor(ctx, body)
+	if e.IndexedChat() {
+		if e.Stream || e.chat.imageKey {
+			return false
+		}
+		if !e.chat.otherPartType && !e.HasConversation && !e.HasPreviousResponseID && !e.historyOrMedia {
+			return true
+		}
+	}
+	return !gjson.GetBytes(body, "stream").Bool() && gjson.ValidBytes(body) &&
+		!openAIGroupAntiDistillationRequestHasOpaqueHistory(body) && !openAIGroupAntiDistillationRequestHasMedia(body)
 }
 
 // A reference can hide prior media even when the current turn only sends text.
@@ -83,7 +101,7 @@ func openAIGroupAntiDistillationRequestHasMedia(body []byte) bool {
 	}
 	for _, field := range []string{"input", "messages"} {
 		content := view.Get(field)
-		if openAIJSONValueMayContainImageInput(content) || openAIGroupAntiDistillationContentHasMedia(content) {
+		if openAIGroupAntiDistillationContentHasMedia(content) {
 			return true
 		}
 	}

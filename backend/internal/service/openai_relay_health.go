@@ -198,6 +198,20 @@ func (r *relayState) reduce(now time.Time) {
 }
 
 func (s *OpenAIGatewayService) forwardRelayAttempt(ctx context.Context, account *Account, model string, forward func() (*OpenAIForwardResult, error)) (result *OpenAIForwardResult, err error) {
+	if throttleOAuthAccount(account) {
+		// Recheck after the account-slot wait. Only one live request can
+		// probe a recovering account, even after simultaneous selections.
+		probe, allowed := s.oauthThrottle.admit(account.ID, time.Now())
+		if !allowed {
+			return nil, markOpenAIInitialAdmissionError(denyOpenAITurn("account_runtime_blocked"))
+		}
+		if probe != nil {
+			defer func() {
+				ok := ctx.Err() == nil && err == nil && result != nil && !result.UsageUnavailable && result.SucceededForScheduling()
+				s.oauthThrottle.finish(account.ID, probe, ok, time.Now())
+			}()
+		}
+	}
 	key, ok := relayKey(account, model)
 	settings := resolveOpenAIProxyStreamCircuitSettings(s)
 	if !ok || settings.disabled {

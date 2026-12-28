@@ -2992,6 +2992,29 @@ describe("admin SettingsView payment visible method controls", () => {
     expect(payload.grok_cross_client_model_map_enabled).toBe(false);
   });
 
+  it("saves image integrity independently from the 9900 fallback", async () => {
+    getSettings.mockResolvedValueOnce({
+      ...baseSettingsResponse,
+      openai_chat_image_integrity_enabled: true,
+      openai_prompt_9900_failover_enabled: false,
+    });
+    const wrapper = mountView();
+    await flushPromises();
+    await openGatewayTab(wrapper);
+    const verify = wrapper.get('[data-testid="chat-image-integrity-toggle"]');
+    const fallback = wrapper.get('[data-testid="prompt-9900-failover-toggle"]');
+    expect((verify.element as HTMLInputElement).checked).toBe(true);
+    expect((fallback.element as HTMLInputElement).checked).toBe(false);
+    await verify.setValue(false);
+    await fallback.setValue(true);
+    await wrapper.find("form").trigger("submit.prevent");
+    await flushPromises();
+    expect(updateSettings.mock.calls.at(-1)?.[0]).toMatchObject({
+      openai_chat_image_integrity_enabled: false,
+      openai_prompt_9900_failover_enabled: true,
+    });
+  });
+
   it("loads and saves the Grok video source URL switch", async () => {
     getSettings.mockResolvedValueOnce({
       ...baseSettingsResponse,

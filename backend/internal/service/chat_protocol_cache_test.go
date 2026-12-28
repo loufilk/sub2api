@@ -43,7 +43,7 @@ func TestGPT62ChatCachePrefixAndUsage(t *testing.T) {
 							sse := `data: {"type":"response.completed","response":{"id":"resp_cache","model":"` + model + `","status":"completed","output":[{"type":"message","role":"assistant","content":[{"type":"output_text","text":"ok"}]}],"usage":{"input_tokens":1000,"output_tokens":10,"input_tokens_details":{"cached_tokens":200,"cache_write_tokens":300,"cache_write_tokens_details":{"ttl_30m_tokens":0,"ttl_12h_tokens":300}}}}}` + "\n\n"
 							upstream := &httpUpstreamRecorder{resp: &http.Response{StatusCode: 200, Header: http.Header{"Content-Type": []string{"text/event-stream"}}, Body: io.NopCloser(strings.NewReader(sse))}}
 							svc := &OpenAIGatewayService{cfg: &config.Config{}, httpUpstream: upstream}
-							account := &Account{ID: 1, Platform: PlatformOpenAI, Type: accountType, Concurrency: 1, Credentials: map[string]any{"api_key": "fixture-key", "access_token": "fixture-token", "chatgpt_account_id": "fixture-account", "base_url": "https://api.openai.com"}}
+							account := &Account{ID: 1, Platform: PlatformOpenAI, Type: accountType, Concurrency: 1, Status: StatusActive, Schedulable: true, Credentials: map[string]any{"api_key": "fixture-key", "access_token": "fixture-token", "chatgpt_account_id": "fixture-account", "base_url": "https://api.openai.com"}}
 							rec := httptest.NewRecorder()
 							c, _ := gin.CreateTestContext(rec)
 							c.Request = httptest.NewRequest(http.MethodPost, "/v1/chat/completions", strings.NewReader(string(wire)))
@@ -57,13 +57,16 @@ func TestGPT62ChatCachePrefixAndUsage(t *testing.T) {
 							require.Equal(t, wantRole, gjson.GetBytes(upstream.lastBody, "input.0.role").String())
 							require.Equal(t, prefix, gjson.GetBytes(upstream.lastBody, "input.0.content.0.text").String())
 							breakpoint := gjson.GetBytes(upstream.lastBody, "input.0.content.0.prompt_cache_breakpoint")
+							options := gjson.GetBytes(upstream.lastBody, "prompt_cache_options")
 							if accountType == AccountTypeOAuth {
+								// The Codex wire contract strips both explicit hints.
 								require.False(t, breakpoint.Exists())
+								require.False(t, options.Exists())
 							} else {
 								require.Equal(t, "explicit", breakpoint.Get("mode").String())
+								require.Equal(t, "explicit", options.Get("mode").String())
+								require.Equal(t, "12h", options.Get("ttl").String())
 							}
-							require.Equal(t, "explicit", gjson.GetBytes(upstream.lastBody, "prompt_cache_options.mode").String())
-							require.Equal(t, "12h", gjson.GetBytes(upstream.lastBody, "prompt_cache_options.ttl").String())
 							require.Equal(t, 1, strings.Count(string(upstream.lastBody), prefix))
 							require.True(t, gjson.GetBytes(upstream.lastBody, "stream").Bool())
 							require.Equal(t, 200, result.Usage.CacheReadInputTokens)

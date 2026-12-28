@@ -842,6 +842,7 @@ func TestOpenAIGatewayServiceForwardImages_OAuthPassesNAndReturnsAllImages(t *te
 	svc.httpUpstream = upstream
 
 	account := &Account{
+		Status: StatusActive, Schedulable: true,
 		ID:       1,
 		Name:     "openai-oauth",
 		Platform: PlatformOpenAI,
@@ -997,6 +998,7 @@ func TestOpenAIGatewayServiceForwardImages_OAuthUpstreamHTTPErrorSurfacesRealErr
 	}
 
 	account := &Account{
+		Status: StatusActive, Schedulable: true,
 		ID:       1,
 		Name:     "openai-oauth",
 		Platform: PlatformOpenAI,
@@ -1055,6 +1057,7 @@ func TestOpenAIGatewayServiceForwardImages_OAuthNonStreamModerationBlockedReturn
 	}
 
 	account := &Account{
+		Status: StatusActive, Schedulable: true,
 		ID:       1,
 		Name:     "openai-oauth",
 		Platform: PlatformOpenAI,
@@ -1105,6 +1108,7 @@ func TestOpenAIGatewayServiceForwardImages_OAuthNonStreamServerErrorReturnsFailo
 	parsed, err := svc.ParseOpenAIImagesRequest(c, body)
 	require.NoError(t, err)
 	account := &Account{
+		Status: StatusActive, Schedulable: true,
 		ID:       21,
 		Name:     "openai-oauth-server-error",
 		Platform: PlatformOpenAI,
@@ -1149,7 +1153,7 @@ func TestOpenAIGatewayServiceForwardImages_OAuth429CarriesSameAccountRetryWindow
 	}}}
 	parsed, err := svc.ParseOpenAIImagesRequest(c, body)
 	require.NoError(t, err)
-	account := &Account{ID: 22, Platform: PlatformOpenAI, Type: AccountTypeOAuth, Credentials: map[string]any{"access_token": "token-123"}}
+	account := &Account{Status: StatusActive, Schedulable: true, ID: 22, Platform: PlatformOpenAI, Type: AccountTypeOAuth, Credentials: map[string]any{"access_token": "token-123"}}
 	startedAt := time.Now()
 
 	result, err := svc.ForwardImages(context.Background(), c, account, body, parsed, "")
@@ -1298,6 +1302,7 @@ func TestOpenAIGatewayServiceForwardImages_OAuthStreamServerErrorAfterFlushDoesN
 	parsed, err := svc.ParseOpenAIImagesRequest(c, body)
 	require.NoError(t, err)
 	account := &Account{
+		Status: StatusActive, Schedulable: true,
 		ID:       22,
 		Name:     "openai-oauth-partial-server-error",
 		Platform: PlatformOpenAI,
@@ -1389,6 +1394,7 @@ func TestOpenAIGatewayServiceForwardImages_APIKeyGenerationUsesConfiguredV1BaseU
 	require.NoError(t, err)
 
 	account := &Account{
+		Status: StatusActive, Schedulable: true,
 		ID:       6,
 		Name:     "openai-apikey",
 		Platform: PlatformOpenAI,
@@ -1438,6 +1444,7 @@ func TestOpenAIGatewayServiceForwardImages_APIKeyAccessStateUsesTypedFailover(t 
 	parsed, err := svc.ParseOpenAIImagesRequest(c, body)
 	require.NoError(t, err)
 	account := &Account{
+		Status: StatusActive, Schedulable: true,
 		ID:       51,
 		Platform: PlatformOpenAI,
 		Type:     AccountTypeAPIKey,
@@ -1487,6 +1494,7 @@ func TestOpenAIGatewayServiceForwardImages_APIKeyRequestTimeoutReturnsFailoverBe
 			parsed, err := svc.ParseOpenAIImagesRequest(c, body)
 			require.NoError(t, err)
 			account := &Account{
+				Status: StatusActive, Schedulable: true,
 				ID: 51, Platform: PlatformOpenAI, Type: AccountTypeAPIKey,
 				Credentials: map[string]any{"api_key": "sk-test"},
 			}
@@ -1533,6 +1541,7 @@ func TestOpenAIGatewayServiceForwardImages_APIKeyStreamJSONResponseBillsImage(t 
 	require.NoError(t, err)
 
 	account := &Account{
+		Status: StatusActive, Schedulable: true,
 		ID:       7,
 		Name:     "openai-apikey",
 		Platform: PlatformOpenAI,
@@ -1582,6 +1591,7 @@ func TestOpenAIGatewayServiceForwardImages_APIKeyStreamRawJSONEventStreamFallbac
 	require.NoError(t, err)
 
 	account := &Account{
+		Status: StatusActive, Schedulable: true,
 		ID:       8,
 		Name:     "openai-apikey",
 		Platform: PlatformOpenAI,
@@ -1635,6 +1645,7 @@ func TestOpenAIGatewayServiceForwardImages_APIKeyStreamMultilineSSEDataBillsImag
 	require.NoError(t, err)
 
 	account := &Account{
+		Status: StatusActive, Schedulable: true,
 		ID:       8,
 		Name:     "openai-apikey",
 		Platform: PlatformOpenAI,
@@ -1696,6 +1707,7 @@ func TestOpenAIGatewayServiceForwardImages_APIKeyEditUsesConfiguredV1BaseURL(t *
 	require.NoError(t, err)
 
 	account := &Account{
+		Status: StatusActive, Schedulable: true,
 		ID:       7,
 		Name:     "openai-apikey",
 		Platform: PlatformOpenAI,
@@ -1755,6 +1767,7 @@ func TestOpenAIGatewayServiceForwardImages_OAuthStreamingTransformsEvents(t *tes
 	svc.httpUpstream = upstream
 
 	account := &Account{
+		Status: StatusActive, Schedulable: true,
 		ID:       2,
 		Name:     "openai-oauth",
 		Platform: PlatformOpenAI,
@@ -1835,6 +1848,7 @@ func TestOpenAIGatewayServiceForwardImages_APIKeyStreamingDrainsAfterClientDisco
 	require.NoError(t, err)
 
 	account := &Account{
+		Status: StatusActive, Schedulable: true,
 		ID:       8,
 		Name:     "openai-apikey",
 		Platform: PlatformOpenAI,
@@ -1909,6 +1923,7 @@ func TestOpenAIGatewayServiceForwardImages_OAuthEditsMultipartUsesResponsesAPI(t
 	svc.httpUpstream = upstream
 
 	account := &Account{
+		Status: StatusActive, Schedulable: true,
 		ID:       3,
 		Name:     "openai-oauth",
 		Platform: PlatformOpenAI,
@@ -1971,6 +1986,7 @@ func TestOpenAIGatewayServiceForwardImages_OAuthEditsStreamingTransformsEvents(t
 	svc.httpUpstream = upstream
 
 	account := &Account{
+		Status: StatusActive, Schedulable: true,
 		ID:       4,
 		Name:     "openai-oauth",
 		Platform: PlatformOpenAI,
@@ -2161,6 +2177,7 @@ func TestOpenAIGatewayServiceForwardImages_OAuthStreamingHandlesOutputItemDoneFa
 	svc.httpUpstream = upstream
 
 	account := &Account{
+		Status: StatusActive, Schedulable: true,
 		ID:       5,
 		Name:     "openai-oauth",
 		Platform: PlatformOpenAI,
@@ -2217,6 +2234,7 @@ func TestOpenAIGatewayServiceForwardImages_OAuthStreamingHandlesMultilineSSE(t *
 	}
 
 	account := &Account{
+		Status: StatusActive, Schedulable: true,
 		ID:       11,
 		Name:     "openai-oauth",
 		Platform: PlatformOpenAI,
@@ -2281,6 +2299,7 @@ func TestOpenAIGatewayServiceForwardImages_OAuthStreamingDrainsAfterClientDiscon
 	svc.httpUpstream = upstream
 
 	account := &Account{
+		Status: StatusActive, Schedulable: true,
 		ID:       9,
 		Name:     "openai-oauth",
 		Platform: PlatformOpenAI,

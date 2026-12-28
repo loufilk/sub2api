@@ -281,6 +281,9 @@ func (s *OpenAIGatewayService) sendCCUpstreamRequest(
 	if err := s.enforceOllamaCloudRequestPricingPreflight(ctx, c, account, body); err != nil {
 		return nil, err
 	}
+	if rejected := verifyChatImages(c, account, body, false); rejected != nil {
+		return nil, rejected
+	}
 	upstreamCtx, releaseUpstreamCtx := detachUpstreamContext(ctx)
 	upstreamReq, err := http.NewRequestWithContext(withOAuth429WireBody(upstreamCtx, body), http.MethodPost, targetURL, bytes.NewReader(body))
 	releaseUpstreamCtx()

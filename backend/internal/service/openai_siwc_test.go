@@ -166,7 +166,7 @@ func TestSIWCRequestUsesOfficialEndpointWithoutCodexSecrets(t *testing.T) {
 	ctx.Request.Header.Set("Cookie", "must-not-forward")
 	ctx.Request.Header.Set("X-Codex-Turn-State", "must-not-forward")
 	service := &OpenAIGatewayService{}
-	req, err := service.buildSIWCRequest(context.Background(), ctx, []byte(`{"model":"gpt-6.1-sol","stream":false,"store":true,"previous_response_id":"old","input":[{"role":"system","content":"rules"}],"tools":[{"type":"function","name":"local","parameters":{"type":"object"}}]}`), "siwc-access")
+	req, err := service.buildSIWCRequest(context.Background(), ctx, nil, []byte(`{"model":"gpt-6.1-sol","stream":false,"store":true,"previous_response_id":"old","input":[{"role":"system","content":"rules"}],"tools":[{"type":"function","name":"local","parameters":{"type":"object"}}]}`), "siwc-access")
 	require.NoError(t, err)
 	require.Equal(t, "https://api.openai.com/v1/responses", req.URL.String())
 	require.Equal(t, "Bearer siwc-access", req.Header.Get("Authorization"))
@@ -183,7 +183,7 @@ func TestSIWCRequestUsesOfficialEndpointWithoutCodexSecrets(t *testing.T) {
 	_, err = normalizeSIWCBody([]byte(`{"tools":[{"type":"tool_search"}]}`))
 	require.Error(t, err)
 	ctx.Request = httptest.NewRequest("POST", "/v1/responses/compact", nil)
-	_, err = service.buildSIWCRequest(context.Background(), ctx, []byte(`{}`), "siwc-access")
+	_, err = service.buildSIWCRequest(context.Background(), ctx, nil, []byte(`{}`), "siwc-access")
 	require.Error(t, err)
 }
 func TestSIWCSelectionDisablesOtherProtocolCapabilities(t *testing.T) {
@@ -279,12 +279,16 @@ func TestSIWCAllHTTPEntryPointsReachDirectRouteWithIndependentToken(t *testing.T
 			raw, err := json.Marshal(grant)
 			require.NoError(t, err)
 			store.ciphertext = "encrypted:" + string(raw)
+			reader.account.Status = StatusActive
+			reader.account.Schedulable = true
 			reader.account.Extra = map[string]any{OpenAISIWCEnabledKey: true}
 			upstream := &httpUpstreamRecorder{err: errors.New("synthetic transport failure")}
 			gateway := openAIClientToolsTestService(upstream)
 			gateway.excelOAuthReauth = reauth
 			body := []byte(`{"model":"gpt-5.4","input":"hello","stream":false}`)
-			if path != "/v1/responses" {
+			if path == "/v1/chat/completions" {
+				body = []byte(`{"model":"gpt-5.4","messages":[{"role":"user","content":[{"type":"text","text":"hello"},{"type":"image_url","image_url":{"url":"https://img.invalid/frame.jpg","detail":"high"}}]}],"max_tokens":64,"stream":false}`)
+			} else if path == "/v1/messages" {
 				body = []byte(`{"model":"gpt-5.4","messages":[{"role":"user","content":"hello"}],"max_tokens":64,"stream":false}`)
 			}
 			c, _ := gin.CreateTestContext(httptest.NewRecorder())
@@ -308,6 +312,12 @@ func TestSIWCAllHTTPEntryPointsReachDirectRouteWithIndependentToken(t *testing.T
 			require.Empty(t, upstream.lastReq.Header.Get("ChatGPT-Account-ID"))
 			require.True(t, gjson.GetBytes(upstream.lastBody, "stream").Bool())
 			require.False(t, gjson.GetBytes(upstream.lastBody, "store").Bool())
+			if path == "/v1/chat/completions" {
+				frame := gjson.GetBytes(upstream.lastBody, `input.#(role=="user").content.1`)
+				require.Equal(t, "input_image", frame.Get("type").String())
+				require.Equal(t, "https://img.invalid/frame.jpg", frame.Get("image_url").String())
+				require.Equal(t, "high", frame.Get("detail").String())
+			}
 			require.Equal(t, "old-access", reader.account.Credentials["access_token"])
 		})
 	}

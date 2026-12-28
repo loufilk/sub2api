@@ -627,7 +627,7 @@ func TestGPT63MappedAliasPersistentCeilingEnforcedAcrossHTTPFallbacks(t *testing
 		c, _ := gin.CreateTestContext(recorder)
 		c.Request = httptest.NewRequest(http.MethodPost, "/v1/responses", strings.NewReader(string(body)))
 		passthroughAcct := &Account{
-			ID: 1, Platform: PlatformOpenAI, Type: AccountTypeAPIKey,
+			ID: 1, Platform: PlatformOpenAI, Type: AccountTypeAPIKey, Status: StatusActive, Schedulable: true,
 			Credentials: map[string]any{"api_key": "sk-test", "base_url": "https://api.openai.com/v1"},
 			Extra:       map[string]any{"openai_passthrough": true},
 		}

@@ -692,11 +692,12 @@ func convertChatContentPartsToResponsesWithCacheControl(parts []ChatContentPart,
 				responseParts = append(responseParts, ResponsesContentPart{Type: "input_audio", AudioURL: "data:" + mime + ";base64," + a.Data, PromptCacheBreakpoint: p.PromptCacheBreakpoint})
 			}
 		case "image_url":
-			if p.ImageURL != nil && p.ImageURL.URL != "" && !isEmptyBase64DataURI(p.ImageURL.URL) {
+			if p.ImageURL != nil && p.ImageURL.URL != "" && !isEmptyBase64DataURI([]byte(p.ImageURL.URL)) {
 				responseParts = append(responseParts, ResponsesContentPart{
 					PromptCacheBreakpoint: p.PromptCacheBreakpoint,
 					Type:                  "input_image",
 					ImageURL:              p.ImageURL.URL,
+					Detail:                p.ImageURL.Detail,
 				})
 			}
 		case "file":
@@ -723,20 +724,13 @@ func convertChatContentPartsToResponsesWithCacheControl(parts []ChatContentPart,
 	return responseParts
 }
 
-func isEmptyBase64DataURI(raw string) bool {
-	if !strings.HasPrefix(raw, "data:") {
+func isEmptyBase64DataURI(raw []byte) bool {
+	if !bytes.HasPrefix(raw, []byte("data:")) {
 		return false
 	}
-	rest := strings.TrimPrefix(raw, "data:")
-	semicolonIdx := strings.Index(rest, ";")
-	if semicolonIdx < 0 {
-		return false
-	}
-	rest = rest[semicolonIdx+1:]
-	if !strings.HasPrefix(rest, "base64,") {
-		return false
-	}
-	return strings.TrimSpace(strings.TrimPrefix(rest, "base64,")) == ""
+	_, rest, found := bytes.Cut(raw, []byte(";"))
+	const prefix = "base64,"
+	return found && bytes.HasPrefix(rest, []byte(prefix)) && len(bytes.TrimSpace(rest[len(prefix):])) == 0
 }
 
 func flattenChatContentParts(parts []ChatContentPart) string {

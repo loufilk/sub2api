@@ -13,6 +13,7 @@ import (
 
 	"github.com/Wei-Shaw/sub2api/internal/pkg/apicompat"
 	"github.com/Wei-Shaw/sub2api/internal/pkg/ctxkey"
+	"github.com/Wei-Shaw/sub2api/internal/pkg/jsonspan"
 	"github.com/Wei-Shaw/sub2api/internal/pkg/openai"
 	"github.com/gin-gonic/gin"
 	"github.com/tidwall/gjson"
@@ -831,7 +832,7 @@ func (p *chatBodyScanner) container(depth int, scope chatScanScope, open byte) b
 func (p *chatBodyScanner) quoted() bool {
 	p.pos++
 	for p.pos < len(p.body) {
-		p.pos += chatPlainStringRun(p.body[p.pos:])
+		p.pos += jsonspan.Plain(p.body[p.pos:])
 		if p.pos == len(p.body) {
 			return false
 		}

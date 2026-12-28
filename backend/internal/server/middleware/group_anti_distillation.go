@@ -29,17 +29,13 @@ func GroupAntiDistillation(check groupAntiDistillationChecker) gin.HandlerFunc {
 		}
 		// Invalid requests retain the normal handler error. Streams (including WS)
 		// never install a pause revalidator, so queued streaming clients stay usable.
-		if !gjson.ValidBytes(body) || jsonBodyRequestsStreamValidated(body) {
-			c.Next()
-			return
-		}
-		model := gjson.GetBytes(body, "model")
-		if model.Type != gjson.String || strings.TrimSpace(model.String()) == "" {
+		model, stream := admissionChatFields(c, body)
+		if stream || strings.TrimSpace(model) == "" {
 			c.Next()
 			return
 		}
 		ctx := service.WithGroupAntiDistillationRequestStart(c.Request.Context(), time.Now())
-		ctx = service.WithGroupAntiDistillationModel(ctx, model.String())
+		ctx = service.WithGroupAntiDistillationModel(ctx, model)
 		boundedCheck := func(ctx context.Context) (time.Duration, error) {
 			bounded, cancel := context.WithTimeout(ctx, 2*time.Second)
 			defer cancel()
@@ -73,4 +69,23 @@ func isAntiDistillationGeneration(c *gin.Context) bool {
 		return false
 	}
 	return c.Request.Method == http.MethodPost && streamOnlyJSONRoutes[c.FullPath()]
+}
+
+// Keep eligibility and pause checks in place. Only share the validation and
+// model/stream lookup with the handler for the same immutable byte slice.
+func admissionChatFields(c *gin.Context, body []byte) (string, bool) {
+	if c.FullPath() == "/v1/chat/completions" {
+		if env, ok := service.ParseOpenAIRequestEnvelope(body); ok && env.IndexedChat() {
+			service.SetOpenAIRequestEnvelope(c, env)
+			return env.Model, env.Stream
+		}
+	}
+	if !gjson.ValidBytes(body) || jsonBodyRequestsStreamValidated(body) {
+		return "", true
+	}
+	model := gjson.GetBytes(body, "model")
+	if model.Type != gjson.String {
+		return "", false
+	}
+	return model.String(), false
 }

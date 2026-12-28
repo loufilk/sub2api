@@ -17,7 +17,7 @@ import (
 )
 
 type openAIImagesBalanceRepo struct {
-	AccountRepository
+	stubOpenAIAccountRepo
 	scope  string
 	reason string
 	until  time.Time
@@ -60,11 +60,12 @@ func TestForwardOpenAIImagesAPIKey_ClassifiesWrappedBalanceBeforeTransientFailov
 		t.Run(tc.name, func(t *testing.T) {
 			repo := &openAIImagesBalanceRepo{}
 			svc := &OpenAIGatewayService{accountRepo: repo, httpUpstream: openAIImagesBalanceUpstream{}, cfg: &config.Config{}}
-			account := &Account{
+			repo.accounts = []Account{{
 				ID: 7, Platform: PlatformOpenAI, Type: AccountTypeAPIKey,
 				Status: StatusActive, Schedulable: true,
 				Credentials: map[string]any{"api_key": "test-key", "base_url": "https://images.example.test"},
-			}
+			}}
+			account := &repo.accounts[0]
 			body := []byte(`{"model":"gpt-image-1","prompt":"cat"}`)
 			recorder := httptest.NewRecorder()
 			c, _ := gin.CreateTestContext(recorder)

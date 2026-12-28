@@ -5,6 +5,7 @@ import (
 	"strings"
 	"unsafe"
 
+	"github.com/Wei-Shaw/sub2api/internal/pkg/jsonspan"
 	"github.com/tidwall/gjson"
 )
 
@@ -19,7 +20,7 @@ type jsonMetaMember struct {
 
 func jsonMetaQuoteEnd(b []byte, pos int) int {
 	for pos < len(b) {
-		pos += chatPlainStringRun(b[pos:])
+		pos += jsonspan.Plain(b[pos:])
 		if pos < len(b) && b[pos] == '"' {
 			return pos + 1
 		}

@@ -1185,6 +1185,19 @@ func TestLoadJWTAccessTokenExpireMinutesFromEnv(t *testing.T) {
 	}
 }
 
+func TestPreparedRouteReadsProfile(t *testing.T) {
+	for _, value := range []string{"", "false", "true"} {
+		t.Run("env="+value, func(t *testing.T) {
+			resetViperWithJWTSecret(t)
+			t.Setenv("DATABASE_PREPARE_ROUTE_READS", value)
+			cfg, err := Load()
+			require.NoError(t, err)
+			want := value == "true" || (value == "" && DistillBuild)
+			require.Equal(t, want, cfg.Database.PrepareRouteReads)
+		})
+	}
+}
+
 func TestLoadDefaultDatabaseSSLMode(t *testing.T) {
 	resetViperWithJWTSecret(t)
 

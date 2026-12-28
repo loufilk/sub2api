@@ -400,7 +400,15 @@ func (d *distillReplay) fixture(w http.ResponseWriter, r *http.Request) {
 }
 
 func (d *distillReplay) router(t *testing.T) http.Handler {
+	return d.routerFor(t, d, false)
+}
+
+func (d *distillReplay) routerFor(t testing.TB, transport service.HTTPUpstream, mixed bool) http.Handler {
 	cfg := &config.Config{}
+	if mixed {
+		cfg.Gateway.OpenAIWS.SessionHashReadOldFallback = true
+		cfg.Gateway.OpenAIWS.SessionHashDualWriteOld = true
+	}
 	cfg.Default.RateMultiplier = 1
 	cfg.Gateway.MaxBodySize = 8 << 20
 	cfg.Gateway.TextMaxBodySize = 8 << 20
@@ -409,6 +417,10 @@ func (d *distillReplay) router(t *testing.T) http.Handler {
 		a := service.Account{ID: id, Platform: service.PlatformOpenAI, Type: d.account, Status: service.StatusActive, Schedulable: true, Priority: int(id), Concurrency: d.concurrency, GroupIDs: []int64{1},
 			Extra:       map[string]any{"openai_request_timezone": "America/Chicago", "openai_responses_supported": false},
 			Credentials: map[string]any{"api_key": "synthetic", "access_token": "synthetic", "chatgpt_account_id": fmt.Sprint(id)}}
+		if mixed {
+			a.Extra["openai_responses_supported"] = true
+			a.Extra["codex_request_compression"] = true
+		}
 		repo.accounts = append(repo.accounts, a)
 	}
 	acquire := func(context.Context, int64, int, string) (bool, error) { return true, nil }
@@ -419,19 +431,27 @@ func (d *distillReplay) router(t *testing.T) http.Handler {
 		service.SettingKeyOpenAIRequestTimezoneEnabled: "true",
 		service.SettingKeyOpenAIRequestTimezoneAuto:    "false",
 	}}, cfg)
-	gw := service.NewOpenAIGatewayService(repo, nil, &openAIWSUsageHandlerUsageLogRepoStub{}, &d.billing, nil, nil, nil, nil, cfg, nil, slots, service.NewBillingService(cfg, nil), nil, nil, d, &service.DeferredService{}, nil, nil, nil, nil, nil, settings, nil)
+	gw := service.NewOpenAIGatewayService(repo, nil, &openAIWSUsageHandlerUsageLogRepoStub{}, &d.billing, nil, nil, nil, nil, cfg, nil, slots, service.NewBillingService(cfg, nil), nil, nil, transport, &service.DeferredService{}, nil, nil, nil, nil, nil, settings, nil)
+	if mixed {
+		gw.SetGroupAntiDistillationService(service.NewGroupAntiDistillationService(&staticHandlerSettingRepo{}, workloadGroups{}, nil, nil, nil))
+	}
 	t.Cleanup(gw.StopOpenAICodexTicketHarvester)
 	t.Cleanup(gw.CloseOpenAIWSPool)
 	h := NewOpenAIGatewayHandler(gw, slots, cache, service.NewAPIKeyService(nil, nil, nil, nil, nil, nil, cfg), nil, nil, nil, nil, cfg)
 	h.maxAccountSwitches = 2
 	router := gin.New()
-	router.POST(distillPath, func(c *gin.Context) {
+	chain := []gin.HandlerFunc{func(c *gin.Context) {
 		g := &service.Group{ID: 1, Platform: service.PlatformOpenAI, Status: service.StatusActive, Hydrated: true, RateMultiplier: 1}
 		k := &service.APIKey{ID: 2, UserID: 3, GroupID: &g.ID, Group: g, User: &service.User{ID: 3, Status: service.StatusActive, Balance: 1e9}, AllowLongContext: os.Getenv("DISTILL_REPLAY_RESTRICTED_KEY") != "1"}
 		c.Set(string(middleware.ContextKeyAPIKey), k)
 		c.Set(string(middleware.ContextKeyUser), middleware.AuthSubject{UserID: 3, Concurrency: d.concurrency})
 		c.Request = c.Request.WithContext(context.WithValue(c.Request.Context(), ctxkey.ClientRequestID, c.GetHeader("X-Fixture-ID")))
-	}, middleware.ClientRequestID(), h.ChatCompletions)
+	}, middleware.ClientRequestID()}
+	if mixed {
+		chain = append(chain, middleware.GroupModelAllowlist(), middleware.RejectConflictingRequestFields(), middleware.APIKeyModelPolicy(),
+			middleware.GroupAntiDistillation(func(context.Context, *service.APIKey) (time.Duration, error) { return 0, nil }))
+	}
+	router.POST(distillPath, append(chain, h.ChatCompletions)...)
 	return router
 }
 

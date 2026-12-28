@@ -822,7 +822,7 @@ func (s *SettingService) SetRateLimit429CooldownSettings(ctx context.Context, se
 	if err := s.settingRepo.Set(ctx, SettingKeyRateLimit429CooldownSettings, string(data)); err != nil {
 		return err
 	}
-	s.retry429.store(settings.RetryCount)
+	s.retry429.store(*settings)
 	return nil
 }
 

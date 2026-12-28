@@ -41,6 +41,7 @@ func TestOpenAIGPT61CompatEffortValidationHTTP(t *testing.T) {
 						model = "gpt-6.1-sol"
 					}
 					account := rawGPT56ResponsesAPIKeyAccount(tc.model, model)
+					account.Status, account.Schedulable = StatusActive, true
 					body := []byte(fmt.Sprintf(`{"model":%q,"stream":%t,"reasoning_effort":%q,"messages":[{"role":"user","content":"hello"}]}`, tc.model, stream, tc.effort))
 					path := "/v1/chat/completions"
 					if route == "responses-chat" {

@@ -96,6 +96,42 @@ func TestUpdateSettingsGrokVideoSourceURLSwitchRoundTrips(t *testing.T) {
 	require.Equal(t, "false", repo.values[service.SettingKeyGrokVideoSourceURLEnabled])
 }
 
+func TestUpdateSettingsOpenAIChatImageIntegritySwitchRoundTrips(t *testing.T) {
+	h, repo := newStepUpSwitchTestHandler(t, map[string]string{
+		service.SettingKeyOpenAIChatImageIntegrityEnabled: "false",
+	})
+
+	rec := doUpdateSettings(t, h, map[string]any{"openai_chat_image_integrity_enabled": true}, nil)
+	require.Equal(t, http.StatusOK, rec.Code)
+	require.Equal(t, "true", repo.values[service.SettingKeyOpenAIChatImageIntegrityEnabled])
+
+	rec = doUpdateSettings(t, h, map[string]any{"smtp_from_email": "other@example.com"}, nil)
+	require.Equal(t, http.StatusOK, rec.Code)
+	require.Equal(t, "true", repo.values[service.SettingKeyOpenAIChatImageIntegrityEnabled])
+
+	rec = doUpdateSettings(t, h, map[string]any{"openai_chat_image_integrity_enabled": false}, nil)
+	require.Equal(t, http.StatusOK, rec.Code)
+	require.Equal(t, "false", repo.values[service.SettingKeyOpenAIChatImageIntegrityEnabled])
+}
+
+func TestUpdateSettingsOpenAIPrompt9900FailoverSwitchRoundTrips(t *testing.T) {
+	h, repo := newStepUpSwitchTestHandler(t, map[string]string{
+		service.SettingKeyOpenAIPrompt9900FailoverEnabled: "false",
+	})
+
+	rec := doUpdateSettings(t, h, map[string]any{"openai_prompt_9900_failover_enabled": true}, nil)
+	require.Equal(t, http.StatusOK, rec.Code)
+	require.Equal(t, "true", repo.values[service.SettingKeyOpenAIPrompt9900FailoverEnabled])
+
+	rec = doUpdateSettings(t, h, map[string]any{"smtp_from_email": "other@example.com"}, nil)
+	require.Equal(t, http.StatusOK, rec.Code)
+	require.Equal(t, "true", repo.values[service.SettingKeyOpenAIPrompt9900FailoverEnabled])
+
+	rec = doUpdateSettings(t, h, map[string]any{"openai_prompt_9900_failover_enabled": false}, nil)
+	require.Equal(t, http.StatusOK, rec.Code)
+	require.Equal(t, "false", repo.values[service.SettingKeyOpenAIPrompt9900FailoverEnabled])
+}
+
 func TestUpdateSettingsOpenAI409OmitEncryptedHistorySwitchRoundTrips(t *testing.T) {
 	h, repo := newStepUpSwitchTestHandler(t, map[string]string{
 		service.SettingKeyOpenAI409OmitEncryptedHistoryEnabled: "false",

@@ -17,48 +17,46 @@ func TestParseOpenAIResponsesIngressFields(t *testing.T) {
 		"reasoning_effort": " high ",
 		"output_config": {"effort": " low "}
 	}`)
-	fields := parseOpenAIResponsesIngressFields(body)
+	fields := service.ParseOpenAIRequestEnvelopeValidated(body)
 	require.True(t, fields.ModelValid)
 	require.Equal(t, "gpt-6.2-astra", fields.Model)
 	require.True(t, fields.StreamValid)
 	require.True(t, fields.Stream)
 	require.Equal(t, "resp_abc", fields.PreviousResponseID)
-	require.Equal(t, "medium", fields.ReasoningEffort)
-	require.Equal(t, "high", fields.ReasoningEffortTop)
+	require.Equal(t, "medium", fields.ReasoningEffortField)
+	require.Equal(t, "high", fields.FlatReasoningEffort)
 	require.Equal(t, "low", fields.OutputConfigEffort)
 
-	tier, err := service.ValidateOpenAIServiceTierResult(fields.ServiceTier)
-	require.NoError(t, err)
-	require.Equal(t, "priority", tier)
+	require.NoError(t, fields.ServiceTierErr)
+	require.Equal(t, "priority", fields.ServiceTierNorm)
 
 	// Invalid stream type.
-	badStream := parseOpenAIResponsesIngressFields([]byte(`{"model":"gpt-6.2-astra","stream":"true"}`))
+	badStream := service.ParseOpenAIRequestEnvelopeValidated([]byte(`{"model":"gpt-6.2-astra","stream":"true"}`))
 	require.True(t, badStream.ModelValid)
 	require.False(t, badStream.StreamValid)
 
 	// Missing/non-string model.
-	missingModel := parseOpenAIResponsesIngressFields([]byte(`{"stream":false}`))
+	missingModel := service.ParseOpenAIRequestEnvelopeValidated([]byte(`{"stream":false}`))
 	require.False(t, missingModel.ModelValid)
 	require.True(t, missingModel.StreamValid)
 	require.False(t, missingModel.Stream)
 
 	// Escaped keys.
-	escaped := parseOpenAIResponsesIngressFields([]byte(`{"\u006dodel":"gpt-6.2-astra","\u0073tream":true,"service_tier":"invalid"}`))
+	escaped := service.ParseOpenAIRequestEnvelopeValidated([]byte(`{"\u006dodel":"gpt-6.2-astra","\u0073tream":true,"service_tier":"invalid"}`))
 	require.True(t, escaped.ModelValid)
 	require.Equal(t, "gpt-6.2-astra", escaped.Model)
 	require.True(t, escaped.StreamValid)
 	require.True(t, escaped.Stream)
-	_, err = service.ValidateOpenAIServiceTierResult(escaped.ServiceTier)
-	require.Error(t, err)
+	require.Error(t, escaped.ServiceTierErr)
 
 	// Non-object root.
-	arr := parseOpenAIResponsesIngressFields([]byte(`[{"model":"x"}]`))
+	arr := service.ParseOpenAIRequestEnvelopeValidated([]byte(`[{"model":"x"}]`))
 	require.False(t, arr.ModelValid)
 	require.True(t, arr.StreamValid)
 
 	// Duplicate parent keys keep scanning until nested effort exists.
-	dupParent := parseOpenAIResponsesIngressFields([]byte(`{"model":"gpt-6.2-astra","reasoning":{},"reasoning":{"effort":"xhigh"},"output_config":null,"output_config":{"effort":"low"}}`))
-	require.Equal(t, "xhigh", dupParent.ReasoningEffort)
+	dupParent := service.ParseOpenAIRequestEnvelopeValidated([]byte(`{"model":"gpt-6.2-astra","reasoning":{},"reasoning":{"effort":"xhigh"},"output_config":null,"output_config":{"effort":"low"}}`))
+	require.Equal(t, "xhigh", dupParent.ReasoningEffortField)
 	require.Equal(t, "low", dupParent.OutputConfigEffort)
 }
 

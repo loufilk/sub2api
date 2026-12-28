@@ -74,6 +74,7 @@ func TestForwardImagesAppliesResponseHeaderTimeoutForSelectedGroup(t *testing.T)
 			credentials = map[string]any{"access_token": "token", "chatgpt_account_id": "account"}
 		}
 		return &Account{
+			Status: StatusActive, Schedulable: true,
 			ID: 1, Name: "image", Platform: PlatformOpenAI, Type: accountType, Credentials: credentials,
 			GroupIDs: []int64{groupID},
 		}

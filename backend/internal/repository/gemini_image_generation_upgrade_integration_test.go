@@ -7,6 +7,7 @@ import (
 	"database/sql"
 	"fmt"
 	"net/url"
+	"os"
 	"strings"
 	"testing"
 	"time"
@@ -14,6 +15,7 @@ import (
 	"entgo.io/ent/dialect"
 	entsql "entgo.io/ent/dialect/sql"
 	dbent "github.com/Wei-Shaw/sub2api/ent"
+	"github.com/Wei-Shaw/sub2api/internal/config"
 	"github.com/Wei-Shaw/sub2api/internal/service"
 	"github.com/google/uuid"
 	"github.com/lib/pq"
@@ -77,7 +79,7 @@ func newImageUpgradeDatabase(t *testing.T, ctx context.Context) (*sql.DB, *dbent
 		require.NoError(t, err, "drop isolated image-upgrade fixture database")
 	})
 	dsn.Path = "/" + databaseName
-	db, err := sql.Open("postgres", dsn.String())
+	db, err := openGatewayPostgres(dsn.String(), config.DistillBuild && os.Getenv("DISTILL_DB_PLANS") != "off", false)
 	require.NoError(t, err)
 	t.Cleanup(func() { require.NoError(t, db.Close()) })
 	var connectedDatabase string

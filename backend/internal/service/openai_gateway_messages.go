@@ -996,9 +996,17 @@ func (s *OpenAIGatewayService) readOpenAICompatBufferedTerminal(
 			o.search.observeOpenAI([]byte(raw), gjson.Get(raw, "type").Str)
 		}
 		payload := restoreCodexToolNamesFromContext(c, []byte(raw))
-		outputSlots.Observe(payload)
-
 		var event apicompat.ResponsesStreamEvent
+		if index, plain := simpleTextDelta(payload, &event); plain {
+			if event.Delta != "" {
+				slot := outputSlots.slotForIndex(index, false, "message", event.ItemID, "", false, true)
+				slot.text.write(int64(event.ContentIndex), event.Delta)
+			}
+			s.parseSSEUsageBytesWithType(payload, event.Type, &usage)
+			acc.ProcessEvent(&event)
+			return false
+		}
+		outputSlots.Observe(payload)
 		if err := json.Unmarshal(payload, &event); err != nil {
 			if !atEOF {
 				logger.L().Warn(logPrefix+": failed to parse event",

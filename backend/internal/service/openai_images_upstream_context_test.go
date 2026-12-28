@@ -39,6 +39,7 @@ func newOpenAIImagesTestService(upstream HTTPUpstream) *OpenAIGatewayService {
 
 func newOpenAIImagesAPIKeyAccount() *Account {
 	return &Account{
+		Status: StatusActive, Schedulable: true,
 		ID:       31,
 		Name:     "openai-apikey-images",
 		Platform: PlatformOpenAI,

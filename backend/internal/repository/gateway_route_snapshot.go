@@ -106,6 +106,7 @@ func (r *accountRepository) readRouteEntities(ctx context.Context, filter predic
 		}
 		defer release()
 		defer done()
+		read = routePlanContext(read, r.sql)
 	}
 	query := observerAccountQuery(read, reader.client.Account.Query()).
 		Where(filter, dbaccount.DeletedAtIsNil(), routeProjection(policyID))

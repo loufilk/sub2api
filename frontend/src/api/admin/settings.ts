@@ -655,6 +655,8 @@ export interface SystemSettings {
   grok_cross_client_model_map_enabled: boolean;
   grok_default_base_url_mode: string;
   grok_video_source_url_enabled: boolean;
+  openai_chat_image_integrity_enabled: boolean;
+  openai_prompt_9900_failover_enabled: boolean;
   openai_409_omit_encrypted_history_enabled: boolean;
   openai_same_user_continuation_enabled: boolean;
   openai_400_omit_encrypted_history_enabled: boolean;
@@ -1069,6 +1071,8 @@ export interface UpdateSettingsRequest {
   grok_cross_client_model_map_enabled?: boolean;
   grok_default_base_url_mode?: string;
   grok_video_source_url_enabled?: boolean;
+  openai_chat_image_integrity_enabled?: boolean;
+  openai_prompt_9900_failover_enabled?: boolean;
   openai_409_omit_encrypted_history_enabled?: boolean;
   openai_same_user_continuation_enabled?: boolean;
   openai_400_omit_encrypted_history_enabled?: boolean;

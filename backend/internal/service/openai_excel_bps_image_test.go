@@ -115,16 +115,16 @@ func TestExcelBPS429ImageAndCompactFailOverWithoutCodexState(t *testing.T) {
 				upstream := &httpUpstreamRecorder{resp: &http.Response{StatusCode: http.StatusTooManyRequests, Header: excelBPSQuotaHeaders("100", "100"), Body: io.NopCloser(strings.NewReader(`{"error":{"message":"PRIVATE_UPSTREAM"}}`))}}
 				svc := openAIClientToolsTestService(upstream)
 				t.Cleanup(func() { require.NoError(t, svc.CloseExcelBPSImages()) })
-				svc.settingService = NewSettingService(&excelBPSImageSettingsRepo{values: map[string]string{SettingKeyExcelBPSImageRelayEnabled: "true", SettingKeyExcelBPSImageBaseURL: "https://images.example"}}, svc.cfg)
+				svc.settingService = NewSettingService(&excelBPSImageSettingsRepo{values: map[string]string{SettingKeyExcelBPSImageMode: ExcelBPSImageModeRelay, SettingKeyExcelBPSImageRelayEnabled: "true", SettingKeyExcelBPSImageBaseURL: "https://images.example"}}, svc.cfg)
 				repo := &excelBPSQuotaRepo{writes: make(chan excelBPSQuotaWrite, 4)}
-				svc.accountRepo = repo
+				account := excelAccount()
+				svc.accountRepo = stubOpenAIAccountRepo{AccountRepository: repo, accounts: []Account{*account}}
 				svc.rateLimitService = NewRateLimitService(repo, nil, svc.cfg, nil, nil)
 				svc.rateLimitService.SetAccountRuntimeBlocker(svc)
 				body := []byte(fmt.Sprintf(`{"model":"gpt-6-astra","stream":%t,"input":[{"role":"user","content":[{"type":"input_image","image_url":%q}]}]}`, stream, dataURL))
 				rec := httptest.NewRecorder()
 				c, _ := gin.CreateTestContext(rec)
 				c.Request = httptest.NewRequest(http.MethodPost, path, bytes.NewReader(body))
-				account := excelAccount()
 
 				_, err := svc.Forward(context.Background(), c, account, body)
 

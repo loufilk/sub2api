@@ -18,7 +18,7 @@ func (r *userGroupRateRepository) GetAgentBillingTerms(ctx context.Context, user
 	// Keep the branches exclusive even if a subsite customer has an inviter.
 	var terms service.AgentBillingSnapshot
 	var agentID sql.NullInt64
-	err := r.db.QueryRowContext(ctx, `
+	err := r.db.QueryRowContext(routePlanContext(ctx, r.db), `
 		SELECT u.subsite_id, price.agent_id, COALESCE(price.purchase,0),
 		       COALESCE(price.sale,0), COALESCE(price.customer_rate,0)
 		FROM users u
