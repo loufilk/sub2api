@@ -226,6 +226,7 @@ func (c *ingressCache[K, V]) get(ctx context.Context, key K, load func(context.C
 // SettingService 系统设置服务
 type SettingService struct {
 	chatImagePolicy                    ingressCache[string, chatImagePolicy]
+	distillRetryGroups                 ingressCache[string, map[int64]bool]
 	retry429                           retry429Cache
 	groupQualityPolicyCache            groupQualityPolicyCache
 	scopedAdminKeyRepo                 ScopedAdminKeyRepository

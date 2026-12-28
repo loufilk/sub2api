@@ -507,6 +507,7 @@ func (s *OpenAIGatewayService) newOpenAIHTTPAccountFailoverError(
 		return failoverErr
 	}
 	failoverErr.preserveOpenAIOAuthBinding()
+	failoverErr.distillOAuthAffinity = !isOpenAIRequestScopedCapacityResponse(statusCode, responseHeaders, responseBody, upstreamMsg)
 	return failoverErr
 }
 

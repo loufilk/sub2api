@@ -665,6 +665,7 @@ func (s *OpenAIGatewayService) forwardChatWithModel(
 			return nil, writeContextRejection(c, resp.StatusCode, true, "", nil)
 		}
 		if foErr := s.failoverOpenAIUpstreamHTTPError(ctx, c, account, resp, respBody, upstreamMsg, upstreamModel); foErr != nil {
+			foErr.distillHTTPRejection = completeErrorBody && foErr.StatusCode == resp.StatusCode
 			return nil, foErr
 		}
 		return s.handleChatCompletionsErrorResponse(resp, c, account, billingModel)

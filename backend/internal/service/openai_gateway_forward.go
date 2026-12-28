@@ -1854,6 +1854,7 @@ func (s *OpenAIGatewayService) Forward(ctx context.Context, c *gin.Context, acco
 					shouldDisable,
 					!shouldDisable && account.IsPoolMode() && (account.IsPoolModeRetryableStatus(resp.StatusCode) || isOpenAITransientProcessingError(resp.StatusCode, upstreamMsg, respBody)),
 				)
+				failover.distillHTTPRejection = errorBodyComplete && failover.StatusCode == resp.StatusCode && nativeHTTPAttempts == 1 && !IsOpenAIResponsesCompactPath(c)
 				failover.QuotaRejectedBeforeExecution = quotaRejected
 				if toolDecision != "" {
 					failover.Reason = toolDecision

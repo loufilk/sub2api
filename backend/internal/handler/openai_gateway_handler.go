@@ -1125,6 +1125,7 @@ func (h *OpenAIGatewayHandler) Responses(c *gin.Context) {
 	maxAccountSwitches := h.maxAccountSwitches
 	switchCount := 0
 	headerTimeoutRetries := 0
+	var groupRetry service.DistillGroupRetry
 	var forbiddenBudget grokForbiddenFailoverBudget
 	videoCompatSkipCount := 0
 	const maxVideoCompatSkips = 64
@@ -1762,8 +1763,14 @@ func (h *OpenAIGatewayHandler) Responses(c *gin.Context) {
 						h.handleFailoverExhausted(c, failoverErr, streamStarted)
 						return
 					}
+					decision := groupRetry.Decide(h.gatewayService, c, apiKey.GroupID, account, sessionHashBody, failoverErr, result, streamStarted, requestStart, forwardStart, switchCount)
+					if decision == service.DistillRetryStop {
+						h.handleFailoverExhausted(c, failoverErr, streamStarted)
+						return
+					}
+					groupSwitch := decision == service.DistillRetrySwitch
 					// 池模式：同账号重试
-					if failoverErr.RetryableOnSameAccount {
+					if !groupSwitch && failoverErr.RetryableOnSameAccount {
 						retryLimit := effectiveSameAccountRetryLimit(failoverErr, account)
 						if sameAccountRetryAllowed(failoverErr, sameAccountRetryCount[account.ID], retryLimit) {
 							if retryDelay, permitted := failoverErr.GatewayRetryDelay(c.Request.Context(), sameAccountRetryDelayFor(failoverErr, sameAccountRetryCount[account.ID]+1), true); permitted {
@@ -1787,12 +1794,12 @@ func (h *OpenAIGatewayHandler) Responses(c *gin.Context) {
 							}
 						}
 					}
-					if failoverErr.SameAccountRetryOnly() {
+					if !groupSwitch && failoverErr.SameAccountRetryOnly() {
 						h.handleFailoverExhausted(c, failoverErr, streamStarted)
 						return
 					}
 					c.Request = c.Request.WithContext(service.WithOpenAISameAccountRetry(c.Request.Context(), 0, nil))
-					if !h.admit429Switch(c.Request.Context(), account, failoverErr, switchCount, maxAccountSwitches, &oauth429FailoverState) {
+					if !groupSwitch && !h.admit429Switch(c.Request.Context(), account, failoverErr, switchCount, maxAccountSwitches, &oauth429FailoverState) {
 						h.handleFailoverExhausted(c, failoverErr, streamStarted)
 						return
 					}
@@ -1815,11 +1822,14 @@ func (h *OpenAIGatewayHandler) Responses(c *gin.Context) {
 						)
 						continue
 					}
-					if switchCount >= maxAccountSwitches {
+					if !groupSwitch && switchCount >= maxAccountSwitches {
 						h.handleFailoverExhausted(c, lastFailoverErr, streamStarted)
 						return
 					}
 					switchCount++
+					if groupSwitch {
+						reqLog.Info("distill_safe_group_switch", zap.Int64("account_id", account.ID), zap.Int("upstream_status", failoverErr.StatusCode), zap.Int("switch_count", switchCount))
+					}
 					if !failoverErr.IsGateway429(c.Request.Context()) && h.gatewayService.ShouldStopOpenAIOAuth429Failover(account, failoverErr.StatusCode, switchCount, &oauth429FailoverState) {
 						h.handleFailoverExhausted(c, lastFailoverErr, streamStarted)
 						return

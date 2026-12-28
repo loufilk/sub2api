@@ -506,7 +506,11 @@ func (s *OpenAIGatewayService) forwardOpenAIPassthrough(
 			// 5xx 应先触发多账号 failover，且此时尚未写入下游响应。
 			// probeBody 已在上方任务探测时读取过一次，直接复用避免重复读取。
 			if shouldFailoverOpenAIPassthroughResponse(account, resp.StatusCode, probeBody) {
-				return nil, s.handleFailoverErrorResponsePassthrough(ctx, resp, c, account, body, probeBody)
+				failure := s.handleFailoverErrorResponsePassthrough(ctx, resp, c, account, body, probeBody)
+				if fo, ok := failure.(*UpstreamFailoverError); ok && fo != nil {
+					fo.distillHTTPRejection = completeErrorBody && fo.StatusCode == resp.StatusCode
+				}
+				return nil, failure
 			}
 			return nil, s.handleErrorResponsePassthrough(ctx, resp, c, account, body, probeBody)
 		}
