@@ -1605,6 +1605,7 @@ func (h *OpenAIGatewayHandler) Responses(c *gin.Context) {
 			result.HeaderTimeoutRetries = headerTimeoutRetries
 		}
 		if retryOpenAIInitialAdmission(c, err, result, forwardBody, account.ID, failedAccountIDs, &switchCount, maxAccountSwitches) {
+			retryDomains.Remember(account)
 			lastAdmissionErr = err
 			reqLog.Info("openai.admission_reselecting", zap.Int64("account_id", account.ID), zap.Int("switch_count", switchCount))
 			continue
@@ -4126,6 +4127,7 @@ func (h *OpenAIGatewayHandler) ResponsesWebSocket(c *gin.Context) {
 			return admissible && service.OpenAIWSIngressCanFailover(ctx, c)
 		}
 	}
+	var retryDomains service.DistillRetryDomains
 	handleWSFailover := func(account *service.Account, failoverErr *service.UpstreamFailoverError) bool {
 		if !service.OpenAIWSAgentRecoveryCanRetry(ctx) {
 			closeOpenAIClientWS(wsConn, coderws.StatusPolicyViolation, "agent task was not replayed; original context was preserved")
@@ -4164,6 +4166,7 @@ func (h *OpenAIGatewayHandler) ResponsesWebSocket(c *gin.Context) {
 		failedAccountIDs[account.ID] = struct{}{}
 		lastFailoverErr = failoverErr
 		switchCount++
+		retryDomains.Remember(account)
 		wsSwitchFields := appendUpstreamRetryAfterField([]zap.Field{
 			zap.Int64("account_id", account.ID),
 			zap.Int("upstream_status", failoverErr.StatusCode),
@@ -4206,7 +4209,7 @@ func (h *OpenAIGatewayHandler) ResponsesWebSocket(c *gin.Context) {
 		reqLog.Debug("openai.websocket_account_selecting", zap.Int("excluded_account_count", len(failedAccountIDs)))
 		wsSelectionCtx, _ := compositePoolSelectionRetryContext(ctx, wsPoolDenials)
 		selection, scheduleDecision, err := h.gatewayService.SelectAccountWithSchedulerForCapability(
-			wsSelectionCtx,
+			retryDomains.SelectionContext(wsSelectionCtx),
 			apiKey.GroupID,
 			previousResponseID,
 			sessionHash,

@@ -14,7 +14,8 @@ import (
 )
 
 // DistillRetryDomains belongs to one handler invocation. It records only actual
-// account switches, never candidates skipped during admission. No URLs or
+// accepted switches, including reselecting after a pre-send rejection.
+// Candidates merely inspected by the scheduler are ignored. No URLs or
 // credentials are added to logs, Redis, affinity or the billing identity.
 type DistillRetryDomains struct {
 	hosts []string
