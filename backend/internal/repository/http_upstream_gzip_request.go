@@ -168,10 +168,13 @@ func compactGzipUpload(encoded []byte, source func() (io.ReadCloser, error), len
 		if err != nil {
 			return nil, err
 		}
-		defer r.Close()
 		var out bytes.Buffer
 		out.Grow(int(min(length, 12<<20)))
-		if !encodeUpstreamGzip(&out, r, length) {
+		ok := encodeUpstreamGzip(&out, r, length)
+		if closeErr := r.Close(); closeErr != nil {
+			return nil, closeErr
+		}
+		if !ok {
 			return nil, errors.New("rebuilding gzip upload failed")
 		}
 		return out.Bytes(), nil

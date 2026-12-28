@@ -100,8 +100,8 @@ func TestDistillImageUploadColdReplayAfterCanceledSend(t *testing.T) {
 	require.NoError(t, req.Body.Close())
 	again, err := req.GetBody()
 	require.NoError(t, err)
-	defer again.Close()
 	b, err := io.ReadAll(again)
+	require.NoError(t, again.Close())
 	require.NoError(t, err)
 	require.True(t, bytes.Equal(wire, b))
 }
