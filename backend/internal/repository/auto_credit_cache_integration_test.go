@@ -13,7 +13,6 @@ import (
 	"github.com/redis/go-redis/v9"
 	"github.com/stretchr/testify/require"
 	"os"
-	"strings"
 	"testing"
 )
 
@@ -44,7 +43,18 @@ func TestVipCreditRedisFailureRecoveryAndLatePublisher(t *testing.T) {
 	require.NoError(t, cache.SetUserBalance(ctx, uid, -3))
 	err = svc.RecoverAutoCreditInvalidations(ctx)
 	require.Error(t, err)
-	require.True(t, strings.Contains(err.Error(), "NOPERM"), err)
+	// Redis reports ACL failures inside EVAL as script errors. Verify the
+	// denied operation and principal directly instead of matching client text.
+	entries, logErr := admin.ACLLog(ctx, 1).Result()
+	require.NoError(t, logErr)
+	require.Len(t, entries, 1)
+	require.Equal(t, username, entries[0].Username)
+	require.Equal(t, "command", entries[0].Reason)
+	require.Equal(t, "lua", entries[0].Context)
+	require.Equal(t, "del", entries[0].Object)
+	stale, readErr := cache.GetUserBalance(ctx, uid)
+	require.NoError(t, readErr)
+	require.Equal(t, float64(-3), stale)
 	var stage int
 	require.NoError(t, db.QueryRow(`SELECT stage FROM auto_credit_cache_outbox WHERE user_id=$1`, uid).Scan(&stage))
 	require.Zero(t, stage, "failed Redis invalidation cannot ack durable receipt")

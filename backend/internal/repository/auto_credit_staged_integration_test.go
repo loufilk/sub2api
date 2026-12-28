@@ -34,7 +34,8 @@ func TestVipCreditStagedUsageRollbackAndRecovery(t *testing.T) {
 		require.NoError(t, e)
 	}
 	t.Cleanup(cleanup)
-	_, err = repo.ApplyStagedUsageBilling(ctx, service.UsageBillingEventKey{RequestID: cmd.RequestID, APIKeyID: key})
+	event := service.UsageBillingEventKey{RequestID: cmd.RequestID, APIKeyID: key}
+	_, err = repo.ApplyStagedUsageBilling(ctx, event)
 	require.ErrorContains(t, err, "injected usage failure")
 	var balance string
 	var count int
@@ -46,12 +47,25 @@ func TestVipCreditStagedUsageRollbackAndRecovery(t *testing.T) {
 	}
 	cleanup()
 	require.Zero(t, emailReceiptCount(t, db, uid), "late usage failure must roll back mail with the ledger")
-	result, err := repo.ApplyStagedUsageBilling(ctx, service.UsageBillingEventKey{RequestID: cmd.RequestID, APIKeyID: key})
+	// Removing the fault must not bypass the persisted retry deadline.
+	result, err := repo.ApplyStagedUsageBilling(ctx, event)
+	require.ErrorIs(t, err, errStagedDeferred)
+	require.True(t, service.BillingRemainsRecoverable(err))
+	require.Nil(t, result)
+	// Advance only this event, and only if early admission left it intact.
+	var attempts int
+	require.NoError(t, db.QueryRowContext(ctx, `UPDATE usage_billing_events
+		SET next_attempt_at=clock_timestamp()
+		WHERE request_id=$1 AND api_key_id=$2 AND state='pending' AND failure_code='apply_failed'
+		  AND next_attempt_at>clock_timestamp() AND payload IS NOT NULL AND result IS NULL
+		RETURNING attempts`, cmd.RequestID, key).Scan(&attempts))
+	require.Equal(t, 1, attempts)
+	result, err = repo.ApplyStagedUsageBilling(ctx, event)
 	require.NoError(t, err)
 	require.True(t, result.Result.Applied)
 	require.True(t, result.Result.AutoCreditIssued)
 	require.Equal(t, 1, emailReceiptCount(t, db, uid))
-	result, err = repo.ApplyStagedUsageBilling(ctx, service.UsageBillingEventKey{RequestID: cmd.RequestID, APIKeyID: key})
+	result, err = repo.ApplyStagedUsageBilling(ctx, event)
 	require.NoError(t, err)
 	require.False(t, result.Result.Applied)
 	require.NoError(t, db.QueryRow(`SELECT balance::text FROM users WHERE id=$1`, uid).Scan(&balance))
