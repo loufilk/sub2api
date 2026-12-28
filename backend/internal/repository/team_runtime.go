@@ -180,15 +180,6 @@ func applyTeamBilling(ctx context.Context, tx *sql.Tx, c *service.UsageBillingCo
 	return err
 }
 
-func hasTeamBilling(cmds []*service.UsageBillingCommand) bool {
-	for _, c := range cmds {
-		if c != nil && c.TeamID != nil {
-			return true
-		}
-	}
-	return false
-}
-
 func (r *apiKeyRepository) RotateTeamCredential(ctx context.Context, teamID, actor, keyID int64, stored string) error {
 	return r.withTeamKeyMutation(ctx, teamID, actor, keyID, "key_rotated", nil, false, func(ctx context.Context, tc *dbent.Client) error {
 		result, err := tc.ExecContext(ctx, `UPDATE api_keys SET key=$2,updated_at=now() WHERE id=$1 AND deleted_at IS NULL`, keyID, stored)

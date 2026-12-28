@@ -237,7 +237,7 @@ func (s *BillingCacheService) settleBeforeCredit(ctx context.Context, userID int
 			return nil, nil
 		}
 		for _, result := range batch.Results {
-			s.afterBalanceSettlement(cycle, result)
+			_ = s.afterBalanceSettlement(cycle, result)
 		}
 		return nil, nil
 	})

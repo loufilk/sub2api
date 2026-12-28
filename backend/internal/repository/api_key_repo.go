@@ -506,7 +506,7 @@ func (r *apiKeyRepository) withGrantLock(ctx context.Context, id int64, fn func(
 			return err
 		}
 		if err == nil {
-			defer tx.Rollback()
+			defer func() { _ = tx.Rollback() }()
 			client = tx.Client()
 			ctx = dbent.NewTxContext(ctx, tx)
 		}

@@ -147,10 +147,11 @@ func (l *stagedBillingLanes) execute(owner string, repo stagedBillingExecutor, b
 		result := stagedBillingOutcome{err: err}
 		if err == nil {
 			result.recovery = out[i]
-			if out[i] == deferredStagedResult {
+			switch out[i] {
+			case deferredStagedResult:
 				result.recovery = nil
 				result.err = service.MarkRecoverableBatchFailure(errStagedDeferred)
-			} else if out[i] == nil {
+			case nil:
 				result.err = service.ErrUsageBillingRequestConflict
 			}
 		}
