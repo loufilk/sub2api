@@ -1,0 +1,18 @@
+--- a/distill-edge/edge.conf
++++ b/distill-edge/edge.conf
+@@ -79,5 +79,5 @@
+     location = /v1/chat/completions {
+         client_body_buffer_size 16m;
+-        limit_req zone=distill_chat burst=100 nodelay;
++        limit_req zone=distill_chat burst=480 delay=24;
+         limit_req_status 429;
+         limit_conn distill_chat_conn 2000;
+--- a/nginx.conf
++++ b/nginx.conf
+@@ -74,5 +74,5 @@
+        '"duration":$request_time,"up_code":"$upstream_status","up_connect":"$upstream_connect_time",'
+        '"up_head":"$upstream_header_time","up_time":"$upstream_response_time","done":"$request_completion",'
+-       '"in_encoding":"$enc","out_encoding":"$sent_http_content_encoding","kind":"$response_type"}';
++       '"in_encoding":"$enc","out_encoding":"$sent_http_content_encoding","kind":"$response_type","limit_req":"$limit_req_status","limit_conn":"$limit_conn_status"}';
+     access_log /var/log/nginx/distill-timing.log distill_metrics buffer=128k flush=5s if=$measured;
+     gzip on;
