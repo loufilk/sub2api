@@ -18,6 +18,16 @@ import (
 	"go.uber.org/zap"
 )
 
+// Only the client sees a retryable 429. An image rejection must not trigger
+// upstream rate-limit cooldown or same-account retry handling.
+func (h *OpenAIGatewayHandler) writeChatImageRejection(c *gin.Context, code, message string, streamStarted bool) {
+	if !streamStarted && !c.Writer.Written() {
+		c.Header("Retry-After", "3")
+	}
+	service.SetOpsUpstreamError(c, http.StatusBadGateway, message, "")
+	h.handleStreamingAwareErrorWithCode(c, http.StatusTooManyRequests, "rate_limit_error", code, message, streamStarted, false)
+}
+
 // ChatCompletions handles OpenAI Chat Completions API requests.
 // POST /v1/chat/completions
 func (h *OpenAIGatewayHandler) ChatCompletions(c *gin.Context) {
@@ -519,9 +529,7 @@ func (h *OpenAIGatewayHandler) ChatCompletions(c *gin.Context) {
 						// owns retries for explicitly selected, non-streaming keys.
 						if !failoverClientGone(c) && !c.Writer.Written() && !service.IsResponseCommitted(c) {
 							reqLog.Warn("openai_chat_completions.image_rejected", zap.Int64("account_id", account.ID), zap.String("reason", string(failoverErr.Reason)))
-							c.Header("Retry-After", "3")
-							service.SetOpsUpstreamError(c, http.StatusBadGateway, failoverErr.ClientMessage, "")
-							h.handleStreamingAwareErrorWithCode(c, http.StatusBadGateway, "upstream_error", string(failoverErr.Reason), failoverErr.ClientMessage, streamStarted, false)
+							h.writeChatImageRejection(c, string(failoverErr.Reason), failoverErr.ClientMessage, streamStarted)
 						}
 						return
 					}
@@ -542,9 +550,7 @@ func (h *OpenAIGatewayHandler) ChatCompletions(c *gin.Context) {
 							// feed it into the provider cooldown or retry machinery.
 							if !failoverClientGone(c) && !c.Writer.Written() {
 								const msg = "Image verification failed on three upstream accounts. Please retry later."
-								c.Header("Retry-After", "3")
-								service.SetOpsUpstreamError(c, http.StatusBadGateway, msg, "")
-								h.handleStreamingAwareErrorWithCode(c, http.StatusTooManyRequests, "rate_limit_error", "image_input_retry_exhausted", msg, streamStarted, false)
+								h.writeChatImageRejection(c, "image_input_retry_exhausted", msg, streamStarted)
 							}
 							return
 						}

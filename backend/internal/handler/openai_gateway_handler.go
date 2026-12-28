@@ -5494,9 +5494,8 @@ func (h *OpenAIGatewayHandler) handleFailoverExhausted(c *gin.Context, failoverE
 		h.handleFailoverExhaustedSimple(c, http.StatusBadGateway, streamStarted)
 		return
 	}
-	if failoverErr.Reason == service.OpenAIPrompt9900Reason || failoverErr.Reason == service.OpenAIImageTransferReason {
-		service.SetOpsUpstreamError(c, http.StatusBadGateway, failoverErr.ClientMessage, "")
-		h.handleStreamingAwareErrorWithCode(c, http.StatusBadGateway, "upstream_error", string(failoverErr.Reason), failoverErr.ClientMessage, streamStarted, false)
+	if failoverErr.Reason == service.OpenAIPrompt9900Reason || failoverErr.Reason == service.OpenAIImageTransferReason || failoverErr.Reason == service.OpenAIImageUnverifiedReason {
+		h.writeChatImageRejection(c, string(failoverErr.Reason), failoverErr.ClientMessage, streamStarted)
 		return
 	}
 	if failoverErr.Reason == service.OpenAIAlphaSearchRejectedReason && !streamStarted {

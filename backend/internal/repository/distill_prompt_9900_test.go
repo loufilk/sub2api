@@ -91,8 +91,8 @@ func TestDistillPrompt9900FailoverAndWallet(t *testing.T) {
 		{true, 1, 2, 200, 32246, false, false},
 		{true, 0, 1, 200, 32246, false, false},
 		{false, 1, 1, 200, 9900, false, false},
-		{false, 99, 1, 502, 0, true, true},
-		{false, 99, 1, 502, 0, true, false},
+		{false, 99, 1, 429, 0, true, true},
+		{false, 99, 1, 429, 0, true, false},
 		{false, 0, 1, 200, 32246, true, false},
 	} {
 		_, err := f.DB.ExecContext(t.Context(), `INSERT INTO settings (key,value,updated_at) VALUES ($1,$2,now()) ON CONFLICT(key) DO UPDATE SET value=EXCLUDED.value, updated_at=now()`, service.SettingKeyOpenAIPrompt9900FailoverEnabled, fmt.Sprint(tc.enabled))
@@ -131,13 +131,16 @@ func TestDistillPrompt9900FailoverAndWallet(t *testing.T) {
 		if tc.enabled || tc.direct {
 			require.NotContains(t, string(payload), "blocked answer")
 		}
-		if tc.code == 502 {
+		if tc.code == http.StatusTooManyRequests {
 			require.Equal(t, "3", resp.Header.Get("Retry-After"))
-			require.Equal(t, "image_input_unverified", gjson.GetBytes(payload, "error.code").Str)
+			require.Equal(t, "rate_limit_error", gjson.GetBytes(payload, "error.type").Str)
+			wantCode := "image_input_retry_exhausted"
+			if tc.direct {
+				wantCode = "image_input_unverified"
+			}
+			require.Equal(t, wantCode, gjson.GetBytes(payload, "error.code").Str)
 			require.False(t, gjson.GetBytes(payload, "usage").Exists())
-		} else if tc.code == 429 {
-			require.Equal(t, "3", resp.Header.Get("Retry-After"))
-			require.Equal(t, "image_input_retry_exhausted", gjson.GetBytes(payload, "error.code").Str)
+			require.False(t, gjson.GetBytes(payload, "choices").Exists())
 		} else {
 			require.EqualValues(t, tc.prompt, gjson.GetBytes(payload, "usage.prompt_tokens").Int())
 			if tc.enabled || tc.direct {

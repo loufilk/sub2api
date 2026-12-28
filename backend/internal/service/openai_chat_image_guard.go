@@ -332,6 +332,6 @@ func chatImageFailure(c *gin.Context, account *Account, reason GatewayFailureRea
 	// A nil forward result closes this attempt's wallet intent without a debit.
 	return &UpstreamFailoverError{
 		Stage: GatewayFailureStageRequestCompatibility, Scope: GatewayFailureScopeAccount, Reason: reason,
-		NextAccountAction: action, StatusCode: http.StatusBadGateway, ClientStatusCode: http.StatusBadGateway, ClientMessage: message,
+		NextAccountAction: action, StatusCode: http.StatusBadGateway, ClientStatusCode: http.StatusTooManyRequests, ClientMessage: message,
 	}
 }

@@ -258,6 +258,8 @@ func TestChatImageDirectTransferAndRawResponse(t *testing.T) {
 		r := verifyChatImages(c, account, []byte(`{"input":[]}`), true)
 		require.NotNil(t, r)
 		require.Equal(t, OpenAIImageTransferReason, r.Reason)
+		require.Equal(t, http.StatusTooManyRequests, r.ClientStatusCode)
+		require.Equal(t, http.StatusBadGateway, r.StatusCode)
 		require.False(t, r.ShouldRetryNextAccount())
 		require.False(t, c.Writer.Written())
 		c, w = bindImageCheck(t, svc, body)
