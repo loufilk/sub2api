@@ -257,6 +257,7 @@ func TestAdminRoutePolicyAuthenticationContract(t *testing.T) {
 				observer, restricted, full bool
 			}{
 				{"GET", "/api/v1/admin/accounts", true, true, true},
+				{"GET", "/api/v1/admin/usage/output-quality", false, false, true},
 				{"GET", "/api/v1/admin/accounts/1/cost-guard", false, false, true},
 				{"PUT", "/api/v1/admin/accounts/1/cost-guard", false, false, true},
 				{"GET", "/api/v1/admin/settings", false, false, true},

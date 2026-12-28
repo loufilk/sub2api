@@ -1,4 +1,14 @@
 export default {
+  output: {
+    title: 'Output degradation', scope: 'Read only · Last 120 minutes · 15-minute rounds',
+    rules: 'Only positive outputs and durations count. Buckets use key, logged model and effort (requested first). At least three active OpenAI OAuth accounts need 50 requests each. Peer medians of account P50s and mean durations are weighted by target requests. A drop of at least 35% across 100 comparable samples is suspect. Two consecutive rounds confirm the signal. A 50% drop or 20% shorter duration raises severity to red. Statistical severity persists while at least 50 samples and a 20% drop remain. Audit mismatches appear red in the first closed snapshot, independently of statistics, including zero outputs and disabled or deleted accounts. Initial views replay up to two prior rounds. Results do not establish model capability or external notification status.',
+    failed: 'Query failed. Please try again later.', empty: 'Insufficient samples in this window.', noMatch: 'No matching accounts.',
+    model: 'Model', account: 'Account ID', state: 'Severity and finding', mismatches: 'Upstream mismatches', samples: 'Comparable samples',
+    statistics: 'Statistics', p50: 'Weighted bucket P50', baseline: 'Peer baseline', drop: 'Drop', duration: 'Mean / baseline (ms)',
+    red: 'Red', yellow: 'Yellow', observing: 'Suspected · Observing', confirmed: 'Suspected · Two rounds confirmed',
+    holding: 'Suspected · Awaiting recovery', normal: 'Normal', insufficient: 'Insufficient samples', mismatch: 'Upstream model mismatch',
+    prev: 'Previous', next: 'Next'
+  },
   "rateLimitPending": "HTTP 429 · {n}/3 consecutive rounds",
   "rateLimitDegraded": "HTTP 429 · counted as degraded under the three-round policy",
   "ciallo": {

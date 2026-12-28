@@ -1,4 +1,14 @@
 export default {
+  output: {
+    title: '降智检测', scope: '只读 · 近 120 分钟 · 每 15 分钟一轮',
+    rules: '仅统计输出和耗时为正的请求。按密钥、日志模型、推理强度（优先请求值）分桶，至少 3 个活跃 OpenAI OAuth 账号各有 50 次有效请求，取账号输出 P50 和平均耗时的中位数作基线，按目标账号请求数加权。可比样本满 100 且输出下降 ≥35% 为疑似，连续两轮确认统计信号。下降 ≥50% 或耗时缩短 ≥20% 标红。确认后样本仍满 50 且降幅 ≥20% 时保留统计等级。上游审计独立计数，含无有效输出及已停用或删除的账号，当轮快照发现不匹配即标红。只看已结束的窗口，首次查看最多回算两轮，结果不代表模型能力或外部通知状态。',
+    failed: '查询失败，请稍后重试。', empty: '样本不足，窗口内没有可评估的请求。', noMatch: '没有符合筛选条件的账号。',
+    model: '模型', account: '账号 ID', state: '严重度与判定', mismatches: '上游不匹配', samples: '可比样本',
+    statistics: '统计', p50: '加权分桶 P50', baseline: '同行基线', drop: '降幅', duration: '平均耗时 / 基线 (ms)',
+    red: '红色', yellow: '黄色', observing: '疑似 · 本轮观察', confirmed: '疑似 · 连续两轮确认',
+    holding: '疑似 · 等待恢复', normal: '正常', insufficient: '样本不足', mismatch: '上游模型不匹配',
+    prev: '上一页', next: '下一页'
+  },
   "rateLimitPending": "HTTP 429 · 连续 {n}/3 轮",
   "rateLimitDegraded": "HTTP 429 · 连续三轮，策略计入降智",
   "ciallo": {

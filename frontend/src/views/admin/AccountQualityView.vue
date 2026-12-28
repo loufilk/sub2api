@@ -13,6 +13,7 @@
           </button>
         </template>
       </SmartOpsPageHeader>
+      <OutputQuality v-if="auth.user?.role === 'admin'" :user-id="auth.user.id" />
       <div v-if="error || notice" class="workspace-message" :class="error ? 'message-error' : 'message-success'" :role="error ? 'alert' : 'status'">{{ error || notice }}<button :aria-label="t('qualityOps.dismiss')" @click="error = ''; notice = ''"><Icon name="x" size="sm" /></button></div>
       <div class="workspace-summary">
         <div class="summary-cell"><span class="summary-icon"><Icon name="users" size="md" /></span><div><span>{{ t('qualityOps.rulesTotal') }}</span><strong>{{ store.rulesLoaded ? plans.length : '—' }}</strong></div></div>
@@ -302,6 +303,7 @@
 </template>
 
 <script setup lang="ts">
+import OutputQuality from '@/components/admin/OutputQuality.vue'
 import UpstreamPools from '@/components/admin/operations/UpstreamPools.vue'
 import { computed, onMounted, onBeforeUnmount, ref, watch } from 'vue'
 import { useRoute } from 'vue-router'
