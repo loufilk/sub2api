@@ -178,3 +178,29 @@ func TestBalanceRejectionTemplateDeliveryFailureDoesNotFallbackOrMark(t *testing
 	require.ErrorIs(t, err, ErrSettingNotFound)
 	require.Zero(t, mail.calls.Load())
 }
+
+type drainNotifyUsers struct {
+	UserRepository
+	user *User
+}
+
+func (r drainNotifyUsers) GetByID(context.Context, int64) (*User, error) { return r.user, nil }
+
+func TestBalanceDrainReceiptCrossing(t *testing.T) {
+	notifier, _, mail, user := balanceRejectionFixture(t)
+	cache := &BillingCacheService{userRepo: drainNotifyUsers{user: user}, balanceRejectionNotifier: notifier}
+	before := 12.
+	result := BalanceSettlementResult{DrainID: 1, UserID: user.ID, Amount: 3, NewBalance: 9, BalanceBefore: &before, Notify: true, LastKey: UsageBillingEventKey{APIKeyID: 1, RequestID: "earlier"}}
+	for range 2 {
+		require.NoError(t, cache.afterBalanceSettlement(t.Context(), result))
+		waitBalanceIdle(t, notifier)
+		expireBalanceCooldown(notifier, user.ID)
+		require.Equal(t, int32(1), mail.calls.Load())
+	}
+	// Both endpoints below threshold, even though 9 + gross debit exceeds it.
+	before = 9.5
+	result.LastKey.RequestID = "credit"
+	require.NoError(t, cache.afterBalanceSettlement(t.Context(), result))
+	waitBalanceIdle(t, notifier)
+	require.Equal(t, int32(1), mail.calls.Load())
+}

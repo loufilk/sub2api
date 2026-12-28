@@ -736,6 +736,7 @@ func TestBillingRepairBalanceSettlementStripeLockOrder(t *testing.T) {
 	mock.ExpectQuery("SELECT pg_try_advisory_xact_lock").WillReturnRows(sqlmock.NewRows([]string{"leader"}).AddRow(true))
 	mock.ExpectExec("SET LOCAL lock_timeout").WillReturnResult(sqlmock.NewResult(0, 0))
 	mock.ExpectQuery(`array_agg\(id ORDER BY user_id,id\),array_agg\(user_id ORDER BY user_id,id\).*FOR UPDATE SKIP LOCKED`).WillReturnRows(sqlmock.NewRows([]string{"ids", "owners", "age"}).AddRow("{127,128,255}", "{42,42,42}", 1))
+	mock.ExpectQuery("UPDATE billing_balance_drain_receipts").WillReturnRows(sqlmock.NewRows([]string{"settlement_id"}))
 	mock.ExpectExec("SAVEPOINT wallet_batch").WillReturnResult(sqlmock.NewResult(0, 0))
 	mock.ExpectExec("SELECT u.id FROM users u .*ORDER BY u.id FOR NO KEY UPDATE").WillReturnResult(sqlmock.NewResult(0, 1))
 	mock.ExpectQuery("UPDATE users u SET balance").WillReturnRows(

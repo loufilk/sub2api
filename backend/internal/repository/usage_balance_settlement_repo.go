@@ -70,7 +70,8 @@ func enqueueBalanceSettlement(ctx context.Context, tx *sql.Tx, cmd *service.Usag
 // drain, the old users. Their presence never opts them into new queue writes.
 func (r *usageBillingRepository) PendingBalanceUsers(ctx context.Context) ([]int64, error) {
 	var ids pq.Int64Array
-	err := r.db.QueryRowContext(ctx, `SELECT ARRAY(SELECT DISTINCT user_id FROM billing_balance_pending WHERE event_count>0)`).Scan(&ids)
+	err := r.db.QueryRowContext(ctx, `SELECT ARRAY(SELECT user_id FROM billing_balance_pending WHERE event_count>0
+ UNION SELECT user_id FROM billing_balance_drain_receipts)`).Scan(&ids)
 	return ids, err
 }
 
@@ -141,8 +142,17 @@ func (r *usageBillingRepository) flushBalanceSettlements(ctx context.Context, us
         WHERE available_at<=now() AND ($2::bigint=0 OR user_id=$2)
         ORDER BY available_at,id LIMIT $1 FOR UPDATE SKIP LOCKED) ready`,
 		service.BalanceSettlementBatchSize, userID).Scan(&ids, &owners, &batch.OldestAgeSeconds)
-	if err != nil || len(ids) == 0 {
+	if err != nil {
 		return empty, err
+	}
+	if userID == 0 {
+		batch.Results, err = claimDrainReceipts(ctx, tx)
+		if err != nil {
+			return empty, err
+		}
+	}
+	if len(ids) == 0 && len(batch.Results) == 0 {
+		return empty, nil
 	}
 	batch.Selected = len(ids)
 	// One bulk UPDATE on the normal path. Bound isolation work during an outage.
@@ -151,7 +161,7 @@ func (r *usageBillingRepository) flushBalanceSettlements(ctx context.Context, us
 		// A failing admission assist is rolled back. Only the regular worker
 		// performs poison isolation, with its own bounded retry budget.
 		batch.Results, err = applyBalanceGroup(ctx, tx, ids)
-	} else {
+	} else if len(ids) > 0 {
 		err = settleBalanceGroup(ctx, tx, ids, owners, &batch, &budget, false)
 	}
 	if err != nil {
@@ -337,6 +347,10 @@ func applyBalanceGroup(ctx context.Context, tx *sql.Tx, ids []int64) ([]service.
 	for i := range results {
 		item := &results[i]
 		if sequential[i] {
+			// Credit can change the closing balance. Adding the gross debit
+			// back to it would invent a threshold crossing.
+			before := item.NewBalance
+			item.BalanceBefore = &before
 			if err := settleCreditWallet(ctx, tx, ids, item); err != nil {
 				return nil, err
 			}
@@ -418,10 +432,49 @@ func drainLockedCreditWallet(ctx context.Context, tx *sql.Tx, user int64) error 
 	if len(ids) == 0 {
 		return nil
 	}
-	if _, err := applyBalanceGroup(ctx, tx, ids); err != nil {
+	results, err := applyBalanceGroup(ctx, tx, ids)
+	if err != nil {
 		return fmt.Errorf("%w: %s", errCreditWalletDrainRetryable, err.Error())
 	}
-	return nil
+	// All callers (including media holds) share this transaction. A lost
+	// commit reply must neither suppress this result nor cause another debit.
+	if len(results) != 1 || results[0].UserID != user || results[0].BalanceBefore == nil {
+		return service.ErrUsageBillingRequestConflict
+	}
+	item := results[0]
+	_, err = tx.ExecContext(ctx, `INSERT INTO billing_balance_drain_receipts
+        (settlement_id,user_id,api_key_id,request_id,balance_before,balance_after,amount,notify_user)
+        VALUES ($1,$2,$3,$4,$5,$6,$7,$8)`, ids[len(ids)-1], user, item.LastKey.APIKeyID, item.LastKey.RequestID, *item.BalanceBefore, item.NewBalance, item.Amount, item.Notify)
+	return err
+}
+
+// Only the regular settlement leader claims these immutable receipts. An
+// ambiguous claim commit or a worker crash leaves them eligible after expiry.
+func claimDrainReceipts(ctx context.Context, tx *sql.Tx) ([]service.BalanceSettlementResult, error) {
+	rows, err := tx.QueryContext(ctx, `WITH ready AS (
+ SELECT settlement_id FROM billing_balance_drain_receipts WHERE available_at<=now()
+ ORDER BY settlement_id LIMIT 32 FOR UPDATE SKIP LOCKED
+ ) UPDATE billing_balance_drain_receipts r SET available_at=clock_timestamp()+interval '30 seconds'
+ FROM ready WHERE r.settlement_id=ready.settlement_id
+ RETURNING r.settlement_id,r.user_id,r.api_key_id,r.request_id,r.balance_before,r.balance_after,r.amount,r.notify_user`)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var out []service.BalanceSettlementResult
+	for rows.Next() {
+		var item service.BalanceSettlementResult
+		if err = rows.Scan(&item.DrainID, &item.UserID, &item.LastKey.APIKeyID, &item.LastKey.RequestID, &item.BalanceBefore, &item.NewBalance, &item.Amount, &item.Notify); err != nil {
+			return nil, err
+		}
+		out = append(out, item)
+	}
+	return out, rows.Err()
+}
+
+func (r *usageBillingRepository) AcknowledgeBalanceDrains(ctx context.Context, ids []int64) error {
+	_, err := r.db.ExecContext(ctx, `DELETE FROM billing_balance_drain_receipts WHERE settlement_id=ANY($1::bigint[])`, pq.Array(ids))
+	return err
 }
 
 // A credit changes the opening balance of the next debit. Read the whole
