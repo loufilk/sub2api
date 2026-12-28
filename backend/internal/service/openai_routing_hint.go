@@ -6,6 +6,7 @@ import (
 	"net/http"
 	"strings"
 	"unsafe"
+	"weak"
 
 	"github.com/Wei-Shaw/sub2api/internal/pkg/logger"
 	"go.uber.org/zap"
@@ -154,7 +155,8 @@ type openAIOutboundWireMetaKey struct{}
 
 // The assembled body must remain immutable while its metadata is attached.
 type openAIOutboundWireMeta struct {
-	bodyPtr              *byte
+	// Identity only. A response context may survive long after the write.
+	bodyPtr              weak.Pointer[byte]
 	bodyLen              int
 	model, serviceTier   string
 	fromChatDirectBridge bool
@@ -162,14 +164,14 @@ type openAIOutboundWireMeta struct {
 
 func withOpenAIOutboundWireMeta(ctx context.Context, body []byte, model, serviceTier string, fromChatDirectBridge bool) context.Context {
 	return context.WithValue(ctx, openAIOutboundWireMetaKey{}, &openAIOutboundWireMeta{
-		bodyPtr: unsafe.SliceData(body), bodyLen: len(body),
+		bodyPtr: weak.Make(unsafe.SliceData(body)), bodyLen: len(body),
 		model: model, serviceTier: serviceTier, fromChatDirectBridge: fromChatDirectBridge,
 	})
 }
 
 func openAIOutboundWireMetaFor(ctx context.Context, body []byte) *openAIOutboundWireMeta {
 	m, _ := ctx.Value(openAIOutboundWireMetaKey{}).(*openAIOutboundWireMeta)
-	if m != nil && len(body) == m.bodyLen && len(body) > 0 && unsafe.SliceData(body) == m.bodyPtr {
+	if m != nil && len(body) == m.bodyLen && len(body) > 0 && m.bodyPtr.Value() == unsafe.SliceData(body) {
 		return m
 	}
 	return nil

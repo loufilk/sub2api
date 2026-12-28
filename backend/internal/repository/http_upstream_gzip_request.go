@@ -3,12 +3,15 @@ package repository
 import (
 	"bytes"
 	"compress/gzip"
+	"errors"
 	"io"
 	"log/slog"
 	"mime"
 	"net/http"
 	"strings"
 	"time"
+
+	"github.com/Wei-Shaw/sub2api/internal/pkg/httputil"
 )
 
 const (
@@ -112,6 +115,12 @@ func (s *httpUpstreamService) gzipUpstreamRequestBody(req *http.Request) *http.R
 	}
 	started := time.Now()
 	var buf bytes.Buffer
+	_, compact := req.Body.(*httputil.CompactUpload)
+	if compact {
+		// JPEG batches generally occupy about three quarters of their base64
+		// size on the wire. Avoid repeatedly copying a growing output buffer.
+		buf.Grow(int(min(req.ContentLength, 12<<20)))
+	}
 	ok := encodeUpstreamGzip(&buf, body, req.ContentLength)
 	_ = body.Close()
 	if !ok {
@@ -132,10 +141,15 @@ func (s *httpUpstreamService) gzipUpstreamRequestBody(req *http.Request) *http.R
 	}
 	out.Header.Set("Content-Encoding", "gzip")
 	out.ContentLength = int64(buf.Len())
-	out.GetBody = func() (io.ReadCloser, error) {
-		return io.NopCloser(bytes.NewReader(buf.Bytes())), nil
+	if compact {
+		upload := compactGzipUpload(buf.Bytes(), req.GetBody, req.ContentLength)
+		out.Body, out.GetBody = upload, upload.GetBody
+	} else {
+		out.GetBody = func() (io.ReadCloser, error) {
+			return io.NopCloser(bytes.NewReader(buf.Bytes())), nil
+		}
+		out.Body = io.NopCloser(bytes.NewReader(buf.Bytes()))
 	}
-	out.Body = io.NopCloser(bytes.NewReader(buf.Bytes()))
 	_ = req.Body.Close() // the HTTP client will own and close the replacement
 
 	slog.Info("upstream_request_gzip_compressed",
@@ -145,6 +159,23 @@ func (s *httpUpstreamService) gzipUpstreamRequestBody(req *http.Request) *http.R
 		"wire_bytes", buf.Len(),
 	)
 	return out
+}
+
+// A replay is rare. Only the source plan survives the initial upload.
+func compactGzipUpload(encoded []byte, source func() (io.ReadCloser, error), length int64) *httputil.CompactUpload {
+	return httputil.NewEncodedUpload(encoded, func() ([]byte, error) {
+		r, err := source()
+		if err != nil {
+			return nil, err
+		}
+		defer r.Close()
+		var out bytes.Buffer
+		out.Grow(int(min(length, 12<<20)))
+		if !encodeUpstreamGzip(&out, r, length) {
+			return nil, errors.New("rebuilding gzip upload failed")
+		}
+		return out.Bytes(), nil
+	})
 }
 
 // upstreamGzipHostAllowed matches exact hostnames and "*.example.com" wildcards.

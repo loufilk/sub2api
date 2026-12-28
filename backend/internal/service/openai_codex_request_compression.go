@@ -10,6 +10,7 @@ import (
 	"sync"
 
 	"github.com/Wei-Shaw/sub2api/internal/config"
+	"github.com/Wei-Shaw/sub2api/internal/pkg/httputil"
 	"github.com/klauspost/compress/zstd"
 )
 
@@ -25,6 +26,12 @@ var codexRequestZstdEncoder = sync.OnceValues(func() (*zstd.Encoder, error) {
 		level = zstd.SpeedFastest
 	}
 	return zstd.NewWriter(nil, zstd.WithEncoderLevel(level))
+})
+
+// Inline frames are already JPEG/PNG data. A short lossless history bounds
+// per-encoder scratch without shrinking the window on ordinary text traffic.
+var distillImageZstdEncoder = sync.OnceValues(func() (*zstd.Encoder, error) {
+	return zstd.NewWriter(nil, zstd.WithEncoderLevel(zstd.SpeedFastest), zstd.WithWindowSize(512<<10))
 })
 
 // codexResponsesEndpoint is the parsed form of chatgptCodexURL.
@@ -72,7 +79,12 @@ func applyCodexRequestCompression(req *http.Request, account *Account) error {
 		return nil
 	}
 
-	encoder, err := codexRequestZstdEncoder()
+	_, compact := req.Body.(*httputil.CompactUpload)
+	newEncoder := codexRequestZstdEncoder
+	if compact {
+		newEncoder = distillImageZstdEncoder
+	}
+	encoder, err := newEncoder()
 	if err != nil {
 		return fmt.Errorf("create zstd encoder: %w", err)
 	}
@@ -87,8 +99,20 @@ func applyCodexRequestCompression(req *http.Request, account *Account) error {
 	if req.Body != nil {
 		_ = req.Body.Close()
 	}
-	req.Body = io.NopCloser(bytes.NewReader(compressed))
-	req.GetBody = openAIWireGetBody(compressed)
+	if compact {
+		getBody := req.GetBody
+		upload := httputil.NewEncodedUpload(compressed, func() ([]byte, error) {
+			raw, err := readOpenAIWireBody(getBody)
+			if err != nil {
+				return nil, err
+			}
+			return encoder.EncodeAll(raw, make([]byte, 0, encoder.MaxEncodedSize(len(raw)))), nil
+		})
+		req.Body, req.GetBody = upload, upload.GetBody
+	} else {
+		req.Body = io.NopCloser(bytes.NewReader(compressed))
+		req.GetBody = openAIWireGetBody(compressed)
+	}
 	req.ContentLength = int64(len(compressed))
 	req.Header.Del("Content-Length")
 	req.Header.Set("Content-Encoding", codexRequestContentEncoding)

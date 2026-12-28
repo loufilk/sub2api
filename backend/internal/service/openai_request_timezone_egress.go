@@ -11,6 +11,7 @@ import (
 	"sync"
 	"time"
 
+	"github.com/Wei-Shaw/sub2api/internal/pkg/httputil"
 	"golang.org/x/sync/singleflight"
 )
 
@@ -143,6 +144,11 @@ func readOpenAIWireBody(getBody func() (io.ReadCloser, error)) ([]byte, error) {
 	defer reader.Close()
 	if replay, ok := reader.(*openAIWireReplay); ok && replay.Len() == len(replay.data) {
 		return replay.data, nil
+	}
+	if upload, ok := reader.(*httputil.CompactUpload); ok {
+		if b, ready := upload.Borrow(); ready {
+			return b, nil
+		}
 	}
 	return io.ReadAll(reader)
 }
