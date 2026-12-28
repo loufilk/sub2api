@@ -537,6 +537,12 @@ func doUpstreamRequest(client *http.Client, req *http.Request) (result *http.Res
 	observeUpstreamResponseBody(req, resp)
 	timingTrace.Headers(resp)
 	requesttiming.Encoding(req.Context(), resp)
+	var completion *atomic.Bool
+	if config.DistillBuild && resp.ProtoMajor == 1 && resp.ProtoMinor == 1 && !resp.Close && !req.Close &&
+		resp.StatusCode == http.StatusOK && !resp.Uncompressed && resp.Header.Get("Content-Encoding") == "" &&
+		strings.HasPrefix(strings.ToLower(resp.Header.Get("Content-Type")), "text/event-stream") {
+		completion = pkghttputil.BufferedSSECompletion(req.Context())
+	}
 	if !resp.Uncompressed {
 		resp.Body = requesttiming.WrapStage(req.Context(), resp.Body, "raw_body_first")
 	}
@@ -547,17 +553,19 @@ func doUpstreamRequest(client *http.Client, req *http.Request) (result *http.Res
 	if encoding := strings.TrimSpace(resp.Header.Get("Content-Encoding")); encoding == "" || strings.EqualFold(encoding, "identity") {
 		resp.Body = requesttiming.WrapStage(req.Context(), resp.Body, "decoded_body_first")
 	}
-	resp.Body = &cancelOnCloseBody{ReadCloser: resp.Body, cancel: cancel}
+	resp.Body = &cancelOnCloseBody{ReadCloser: resp.Body, cancel: cancel, completion: completion}
 	return resp, nil
 }
 
 type cancelOnCloseBody struct {
 	io.ReadCloser
-	cancel context.CancelFunc
-	once   sync.Once
-	err    error
-	readMu sync.Mutex
-	closed bool
+	cancel     context.CancelFunc
+	once       sync.Once
+	err        error
+	readMu     sync.Mutex
+	closed     bool
+	completion *atomic.Bool
+	readDone   atomic.Bool
 }
 
 func (b *cancelOnCloseBody) Read(p []byte) (int, error) {
@@ -566,20 +574,32 @@ func (b *cancelOnCloseBody) Read(p []byte) (int, error) {
 	if b.closed {
 		return 0, http.ErrBodyReadAfterClose
 	}
-	return b.ReadCloser.Read(p)
+	n, err := b.ReadCloser.Read(p)
+	if b.completion != nil && err != nil {
+		b.readDone.Store(true)
+	}
+	return n, err
 }
 
 func (b *cancelOnCloseBody) Close() error {
 	b.once.Do(func() {
-		// Cancel before closing, including before closing a decompressor. In Go
-		// 1.27 an early HTTP/1 close concurrent with Read can otherwise leave an
-		// EOF waiter on a reused connection and stall subsequent responses.
-		// Fully consumed responses have already released their transport request,
-		// so cancelling here preserves normal keep-alive reuse.
-		b.cancel()
-		// Wait for an active read to observe cancellation before touching the
-		// body or decompressor. Do not hold readMu while cancelling the request.
-		b.readMu.Lock()
+		if b.completion != nil && b.completion.Load() && !b.readDone.Load() {
+			// The terminal has been delivered. A trailing [DONE] or the last
+			// HTTP/1 chunk is often still in transit. Bound both the tail and
+			// the wait, including a concurrent scanner already in Read.
+			timer := time.AfterFunc(15*time.Millisecond, b.cancel)
+			b.readMu.Lock()
+			if !b.readDone.Load() {
+				_, _ = io.Copy(io.Discard, io.LimitReader(b.ReadCloser, 8<<10))
+			}
+			timer.Stop()
+			b.cancel()
+		} else {
+			// Early close must cancel before waiting on a reader, especially
+			// with compressed bodies or a downstream disconnect.
+			b.cancel()
+			b.readMu.Lock()
+		}
 		defer b.readMu.Unlock()
 		b.closed = true
 		b.err = b.ReadCloser.Close()

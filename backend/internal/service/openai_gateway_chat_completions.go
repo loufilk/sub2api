@@ -14,7 +14,9 @@ import (
 	"sync/atomic"
 	"time"
 
+	"github.com/Wei-Shaw/sub2api/internal/config"
 	"github.com/Wei-Shaw/sub2api/internal/pkg/apicompat"
+	"github.com/Wei-Shaw/sub2api/internal/pkg/httputil"
 	"github.com/Wei-Shaw/sub2api/internal/pkg/logger"
 	"github.com/Wei-Shaw/sub2api/internal/pkg/openai"
 	"github.com/Wei-Shaw/sub2api/internal/pkg/openai_compat"
@@ -561,8 +563,11 @@ func (s *OpenAIGatewayService) forwardChatWithModel(
 	// 6. Build upstream request
 	upstreamCtx, releaseUpstreamCtx := detachUpstreamContext(ctx)
 	cancelUpstream := func() {}
+	var bufferedComplete *atomic.Bool
 	if clientStream {
 		upstreamCtx, cancelUpstream = context.WithCancel(upstreamCtx)
+	} else if config.DistillBuild && account.IsOpenAI() {
+		upstreamCtx, bufferedComplete = httputil.WithBufferedSSECompletion(upstreamCtx)
 	}
 	defer cancelUpstream()
 	if responsesReq != nil {
@@ -602,6 +607,16 @@ func (s *OpenAIGatewayService) forwardChatWithModel(
 	}
 
 	// 7. Send request
+	// The ingress bytes stay available for the handler's account-switch
+	// budget. A verified large upload can relinquish the converted copy
+	// once it has been written, even while waiting for response headers.
+	var imageWire *distillImageWire
+	if !isResponsesShape {
+		imageWire = compactDistillChatUpload(c, upstreamReq, responsesBody)
+		if imageWire != nil {
+			responsesBody = nil
+		}
+	}
 	proxyURL := ""
 	if account.ProxyID != nil && account.Proxy != nil {
 		proxyURL = account.Proxy.URL()
@@ -621,7 +636,10 @@ func (s *OpenAIGatewayService) forwardChatWithModel(
 	// 8. Handle error response with failover
 	if resp.StatusCode >= 400 {
 		respBody, upstreamMsg, completeErrorBody := s.readOpenAIUpstreamErrorWithCompleteness(resp)
-		if completeErrorBody {
+		if completeErrorBody && resp.StatusCode == http.StatusBadRequest {
+			if imageWire != nil {
+				responsesBody = imageWire.bytes()
+			}
 			if failure := s.observeMediaRejection(ctx, c, account, responsesBody, resp.StatusCode, resp.Header, respBody, true); failure != nil {
 				return nil, failure
 			}
@@ -677,6 +695,9 @@ func (s *OpenAIGatewayService) forwardChatWithModel(
 		result, handleErr = s.handleChatStreamingResponse(resp, c, account, originalModel, billingModel, upstreamModel, startTime, len(body))
 	} else {
 		result, handleErr = s.handleChatBufferedStreamingResponse(resp, c, account, originalModel, billingModel, upstreamModel, startTime)
+		if bufferedComplete != nil && handleErr == nil && result != nil && result.Usage.OutputTokens > 0 {
+			bufferedComplete.Store(true)
+		}
 	}
 	if result != nil && errors.Is(handleErr, errGatewayContextRejection) {
 		result.SLAExcluded = true

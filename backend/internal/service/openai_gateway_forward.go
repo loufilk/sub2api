@@ -2368,6 +2368,11 @@ func (s *OpenAIGatewayService) buildUpstreamRequest(ctx context.Context, c *gin.
 	}
 	if len(body) > 0 {
 		req.GetBody = openAIWireGetBody(body)
+		if config.DistillBuild && len(body) >= distillCompactMinBytes && chatCheck(c) != nil {
+			// Keep the original reader identifiable if an adapter later
+			// substitutes Body without replacing GetBody, or vice versa.
+			req.Body = &openAIWireReplay{Reader: bytes.NewReader(body), data: body}
+		}
 	}
 	req = req.WithContext(WithHTTPUpstreamProfile(req.Context(), HTTPUpstreamProfileOpenAI))
 
