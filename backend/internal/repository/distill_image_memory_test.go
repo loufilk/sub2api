@@ -212,8 +212,10 @@ data: [DONE]
 		if err != nil {
 			return err
 		}
-		defer res.Body.Close()
 		b, err := io.ReadAll(res.Body)
+		if closeErr := res.Body.Close(); closeErr != nil {
+			return closeErr
+		}
 		if err != nil || res.StatusCode != 200 || !bytes.Contains(b, []byte("checked")) {
 			return fmt.Errorf("incomplete response status=%d bytes=%d err=%v", res.StatusCode, len(b), err)
 		}

@@ -57,8 +57,10 @@ func TestCompactUploadReplayLifecycle(t *testing.T) {
 				t.Error(err)
 				return
 			}
-			defer cur.Close()
 			data, err := io.ReadAll(cur)
+			if closeErr := cur.Close(); closeErr != nil {
+				t.Error(closeErr)
+			}
 			if err != nil || !bytes.Equal(data, original) {
 				t.Error("cold replay differs")
 			}

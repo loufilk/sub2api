@@ -82,9 +82,9 @@ func compactDistillChatUpload(c *gin.Context, req *http.Request, body []byte) *d
 	if err != nil || reader == nil {
 		return nil
 	}
-	defer reader.Close()
 	r, ok := reader.(*openAIWireReplay)
-	if !ok || len(r.data) != len(body) || r.Len() != len(body) || &r.data[0] != &body[0] {
+	same := ok && r != nil && len(r.data) == len(body) && r.Len() == len(body) && &r.data[0] == &body[0]
+	if closeErr := reader.Close(); closeErr != nil || !same {
 		return nil
 	}
 	p := planDistillImageWire(body, check.expected)
