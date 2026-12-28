@@ -241,9 +241,16 @@ func TestDeepseekToolsPersistedBilling(t *testing.T) {
 					require.NoError(t, cache.PopulateUserBalance(ctx, user.ID, 100))
 					_, err = cache.GetUserBalance(ctx, user.ID)
 					require.ErrorIs(t, err, redis.Nil)
-					fresh, err := billingCache.GetUserBalance(ctx, user.ID)
+					// Drain this reader before expiry so a late write cannot
+					// masquerade as a fill from the subsequent read.
+					reader := service.NewBillingCacheService(NewBillingCache(rdb), users, nil, keys, nil, nil, cfg, nil)
+					fresh, err := reader.GetUserBalance(ctx, user.ID)
+					reader.Stop()
 					require.NoError(t, err)
 					require.InDelta(t, 100-charged, fresh, 1e-10)
+
+					_, err = cache.GetUserBalance(ctx, user.ID)
+					require.ErrorIs(t, err, redis.Nil)
 
 					// Simulate expiry only for this user's live fence.
 					fence := balanceFenceKey(user.ID)
