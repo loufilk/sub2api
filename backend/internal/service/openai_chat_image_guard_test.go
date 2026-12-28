@@ -249,6 +249,90 @@ func TestChatImageDirectKeyBoundaries(t *testing.T) {
 		})
 	}
 }
+func TestChatImageFailoverKeyScope(t *testing.T) {
+	const on = `{"71":"failover"}`
+	a := &Account{ID: 6, Platform: PlatformOpenAI}
+	for _, tc := range []struct {
+		name               string
+		modes              string
+		frames             int
+		extra              string
+		prompt, cache, out int
+		match              bool
+	}{
+		{"9900", on, 41, "", 9900, 9728, 49, true},
+		{"12375", on, 41, "", 12375, 7200, 61, true},
+		{"20204", on, 41, "", 20204, 19853, 100, true},
+		{"20216", on, 41, "", 20216, 11755, 100, true},
+		{"different cache", on, 41, "", 9900, 9897, 49, false},
+		{"normal output", on, 41, "", 20204, 19853, 380, false},
+		{"normal usage", on, 41, "", 32246, 19853, 100, false},
+		{"normal long input", on, 41, "", 84000, 19853, 100, false},
+		{"not enough images", on, 31, "", 9900, 9728, 49, false},
+		{"no images", on, 0, "", 9900, 9728, 49, false},
+		{"tools", on, 41, `,"tools":[{"type":"function"}]`, 20204, 19853, 100, false},
+		{"stream", on, 41, `,"stream":true`, 20204, 19853, 100, false},
+		{"has previous id", on, 41, `,"previous_response_id":"abc"`, 20204, 19853, 100, false},
+		{"other key", `{"72":"failover"}`, 41, "", 9900, 9728, 49, false},
+		{"verify only", `{"71":"verify"}`, 41, "", 20204, 19853, 100, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			svc := imageGuardGateway(&imageCheckSettings{integrity: true, modes: tc.modes})
+			c, w := bindImageCheck(t, svc, imageGuardRequest(tc.frames, tc.extra))
+			r := checkChatImageResponse(c, a, &OpenAIUsage{InputTokens: tc.prompt, CacheReadInputTokens: tc.cache, OutputTokens: tc.out}, "fixture")
+			require.Equal(t, tc.match, r != nil)
+			if r != nil {
+				require.True(t, ChatImageFailoverEnabled(c))
+				require.True(t, r.ShouldRetryNextAccount())
+				require.False(t, r.RetryableOnSameAccount)
+				require.False(t, r.ShouldReportAccountScheduleFailure())
+				require.False(t, r.IsGateway429(c.Request.Context()))
+				require.False(t, c.Writer.Written())
+				require.Empty(t, w.Body.Bytes())
+			}
+		})
+	}
+	svc := imageGuardGateway(&imageCheckSettings{modes: on})
+	c, _ := bindImageCheck(t, svc, imageGuardRequest(41, ""))
+	r := verifyChatImages(c, a, []byte(`{"input":[]}`), true)
+	require.NotNil(t, r)
+	require.True(t, r.ShouldRetryNextAccount())
+	ctx, cancel := context.WithCancel(c.Request.Context())
+	cancel()
+	c.Request = c.Request.WithContext(ctx)
+	require.False(t, verifyChatImages(c, a, []byte(`{"input":[]}`), true).ShouldRetryNextAccount())
+}
+
+func TestChatImageFailoverRawBeforeCommit(t *testing.T) {
+	const m = "gpt-6.3-astra"
+	svc := imageGuardGateway(&imageCheckSettings{modes: `{"71":"failover"}`})
+	for _, tc := range []struct {
+		choice  string
+		refused bool
+	}{
+		{`{"message":{"role":"assistant","content":"anomalous text"}}`, false},
+		{`{"message":{"role":"assistant","refusal":"declined"}}`, true},
+		{`{"message":{"role":"assistant","content":null},"finish_reason":"content_filter"}`, true},
+	} {
+		c, w := bindImageCheck(t, svc, imageGuardRequest(41, ""))
+		src := `{"model":"gpt-6.3-astra","choices":[` + tc.choice + `],"usage":{"prompt_tokens":12375,"completion_tokens":61,"prompt_tokens_details":{"cached_tokens":12160}}}`
+		resp := &http.Response{Body: io.NopCloser(strings.NewReader(src)), StatusCode: 200, Header: http.Header{}}
+		res, err := svc.bufferRawChatCompletions(c, resp, structuredInputRetryTestAccount(), m, m, m, nil, nil, time.Now())
+		require.Nil(t, res)
+		var fo *UpstreamFailoverError
+		if tc.refused {
+			require.Error(t, err)
+			require.False(t, errors.As(err, &fo))
+			require.Equal(t, http.StatusBadRequest, w.Code)
+		} else {
+			require.ErrorAs(t, err, &fo)
+			require.True(t, fo.ShouldRetryNextAccount())
+			require.False(t, c.Writer.Written())
+			require.Empty(t, w.Body.String())
+		}
+	}
+}
+
 func TestChatImageDirectTransferAndRawResponse(t *testing.T) {
 	for _, mode := range []string{"strict", "verify"} {
 		svc := imageGuardGateway(&imageCheckSettings{modes: fmt.Sprintf(`{"71":"%s"}`, mode)})

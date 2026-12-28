@@ -1094,7 +1094,16 @@ func (s *OpenAIGatewayService) handleChatBufferedStreamingResponse(
 	acc.SupplementResponseOutput(finalResponse)
 
 	chatResp := apicompat.ResponsesToChatCompletions(finalResponse, originalModel)
-	if chatResp.Usage != nil {
+	if chatResp.Usage != nil && knownFrameReply(&usage) {
+		if ChatImageFailoverEnabled(c) && len(chatResp.Choices) > 0 &&
+			(chatResp.Choices[0].Message.Refusal != "" || chatResp.Choices[0].FinishReason == "content_filter" ||
+				(finalResponse.IncompleteDetails != nil && finalResponse.IncompleteDetails.Reason == "moderation")) {
+			// A refusal is a terminal provider decision, not an image delivery
+			// anomaly. Do not switch providers or generate a billable result.
+			MarkOpenAIUpstreamSafetyEvent(c, http.StatusOK, terminalRawPayload, requestID)
+			writeChatCompletionsError(c, http.StatusBadRequest, "invalid_request_error", "The upstream declined this request.")
+			return nil, fmt.Errorf("upstream explicitly declined the image request")
+		}
 		if rejected := checkChatImageResponse(c, account, &usage, requestID); rejected != nil {
 			return nil, rejected
 		}

@@ -29,11 +29,17 @@ import (
 // upstream transport is replaced. No network request reaches a provider.
 type prompt9900Peer struct {
 	service.HTTPUpstream
-	mu     sync.Mutex
-	ids    []int64
-	fail   int
-	calls  int
-	scaled bool
+	mu      sync.Mutex
+	ids     []int64
+	fail    int
+	calls   int
+	scaled  bool
+	replies []frameReply
+}
+
+type frameReply struct {
+	prompt, cache, output int
+	refusal               bool
 }
 
 func (p *prompt9900Peer) DoWithTLS(r *http.Request, proxy string, id int64, n int, _ *tlsfingerprint.Profile) (*http.Response, error) {
@@ -56,6 +62,14 @@ func (p *prompt9900Peer) Do(r *http.Request, _ string, id int64, _ int) (*http.R
 	frame := fmt.Sprintf("data: "+`{"type":"response.completed","response":{"id":"resp_%d","status":"completed","model":"gpt-6.3-astra","output":[{"type":"message","role":"assistant","content":[{"type":"output_text","text":"%s"}]}],"usage":{"input_tokens":%d,"input_tokens_details":{"cached_tokens":9728},"output_tokens":49,"total_tokens":%d}}}`+"\n\ndata: [DONE]\n\n", p.calls, content, n, n+49)
 	if p.scaled && n == 9900 {
 		frame = strings.NewReplacer(`"input_tokens":9900`, `"input_tokens":20204`, `"cached_tokens":9728`, `"cached_tokens":19853`, `"output_tokens":49`, `"output_tokens":100`, `"total_tokens":9949`, `"total_tokens":20304`).Replace(frame)
+	}
+	if len(p.replies) >= len(p.ids) {
+		u := p.replies[len(p.ids)-1]
+		part := `{"type":"output_text","text":"unverified sentinel"}`
+		if u.refusal {
+			part = `{"type":"refusal","refusal":"explicit refusal"}`
+		}
+		frame = fmt.Sprintf("data: "+`{"type":"response.completed","response":{"id":"reply_%d","status":"completed","model":"gpt-6.3-astra","output":[{"type":"message","role":"assistant","content":[%s]}],"usage":{"input_tokens":%d,"input_tokens_details":{"cached_tokens":%d},"output_tokens":%d,"total_tokens":%d}}}`+"\n\ndata: [DONE]\n\n", p.calls, part, u.prompt, u.cache, u.output, u.prompt+u.output)
 	}
 	return &http.Response{StatusCode: http.StatusOK, Header: http.Header{"Content-Type": []string{"text/event-stream"}, "X-Request-Id": []string{fmt.Sprintf("upstream-%d", p.calls)}}, Body: io.NopCloser(strings.NewReader(frame)), Request: r}, nil
 }

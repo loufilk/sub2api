@@ -23,7 +23,8 @@ type chatImagePolicy struct {
 	verify, shortReply bool
 	// Numeric IDs from the authenticated API key, never client headers.
 	// A key may opt into direct errors on transfer mismatch ("verify")
-	// or also on known multi-frame anomalies ("strict").
+	// or also on known multi-frame anomalies ("strict"). "failover" checks
+	// the same patterns and lets the scheduler select a different account.
 	keyModes map[int64]string
 }
 
@@ -57,10 +58,10 @@ func (s *SettingService) imagePolicy(ctx context.Context) chatImagePolicy {
 
 type chatImageRef struct{ url, detail string }
 type chatImageCheck struct {
-	policy         chatImagePolicy
-	direct, strict bool
-	body           []byte
-	expected       []chatImageRef
+	policy                   chatImagePolicy
+	direct, strict, failover bool
+	body                     []byte
+	expected                 []chatImageRef
 }
 
 // Register only on the public Chat handler, before any account-specific
@@ -77,8 +78,9 @@ func (s *OpenAIGatewayService) BindChatImageChecks(c *gin.Context, env *OpenAIRe
 	astra := !env.Stream && env.TrimmedModel == "gpt-6.3-astra" && !env.gatewayModelNeedsFallback
 	standalone := astra && !env.hasToolEntries && !env.HasConversation && !env.HasPreviousResponseID
 	mode := policy.keyModes[apiKeyID]
-	direct := astra && apiKeyID > 0 && (mode == "verify" || mode == "strict")
-	policy.verify = policy.verify || direct
+	failover := apiKeyID > 0 && standalone && mode == "failover"
+	direct := astra && apiKeyID > 0 && (mode == "verify" || mode == "strict" || (mode == "failover" && !standalone))
+	policy.verify = policy.verify || direct || failover
 	policy.shortReply = policy.shortReply && standalone
 	if !policy.verify && !policy.shortReply {
 		return
@@ -89,7 +91,7 @@ func (s *OpenAIGatewayService) BindChatImageChecks(c *gin.Context, env *OpenAIRe
 	}
 	c.Set(chatImageCheckKey, &chatImageCheck{
 		policy: policy, body: body, expected: expected, direct: direct,
-		strict: direct && standalone && mode == "strict",
+		strict: failover || (direct && standalone && mode == "strict"), failover: failover,
 	})
 }
 
@@ -233,6 +235,13 @@ func chatCheck(c *gin.Context) *chatImageCheck {
 	return check
 }
 
+// ChatImageFailoverEnabled returns the immutable, key-scoped decision from
+// ingress. An account switch must not change a running request's policy.
+func ChatImageFailoverEnabled(c *gin.Context) bool {
+	check := chatCheck(c)
+	return check != nil && check.failover
+}
+
 // Run at the provider-specific JSON boundary, before compression and I/O.
 // Identical raw passthrough needs no second scan. Explicit detail must survive;
 // a provider may fill a default when the client omitted it.
@@ -293,7 +302,7 @@ func checkChatImageResponse(c *gin.Context, account *Account, usage *OpenAIUsage
 		return nil
 	}
 	// Keep the previous, separately configured 9900 failover policy intact.
-	// Only the targeted frame-batch workflow opts into direct retryable errors.
+	// The per-key policy also checks the other known frame-batch variants.
 	strict := check.strict && len(check.expected) >= 32
 	legacy := check.policy.shortReply && usage.InputTokens == 9900 && usage.CacheReadInputTokens == 9728 && usage.OutputTokens == 49
 	if !strict && !legacy {
@@ -317,7 +326,7 @@ func chatImageFailure(c *gin.Context, account *Account, reason GatewayFailureRea
 	action := NextAccountRetry
 	ctx := c.Request.Context()
 	check := chatCheck(c)
-	if reason == OpenAIImageUnverifiedReason || (reason == OpenAIImageTransferReason && check != nil && check.direct) ||
+	if (reason == OpenAIImageUnverifiedReason && (check == nil || !check.failover)) || (reason == OpenAIImageTransferReason && check != nil && check.direct) ||
 		ctx.Err() != nil || c.Writer.Written() || IsResponseCommitted(c) || isControlledExperiment(ctx) || OpenAIAgentRecoveryNoReplay(ctx) {
 		action = NextAccountStop
 	}

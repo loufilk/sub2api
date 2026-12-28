@@ -748,8 +748,16 @@ func (s *OpenAIGatewayService) bufferRawChatCompletions(
 		upstreamRequestID := firstNonEmpty(requestID, resp.Header.Get("xai-request-id"))
 		return nil, newGrokMissingUsageFailoverError(c, account, upstreamRequestID)
 	}
-	if rejected := checkChatImageResponse(c, account, &usage, requestID); rejected != nil {
-		return nil, rejected
+	if knownFrameReply(&usage) {
+		if ChatImageFailoverEnabled(c) && (GetOpsOpenAISafety(c) != nil ||
+			gjson.GetBytes(respBody, "choices.0.message.refusal").String() != "" ||
+			gjson.GetBytes(respBody, "choices.0.finish_reason").String() == "content_filter") {
+			writeChatCompletionsError(c, http.StatusBadRequest, "invalid_request_error", "The upstream declined this request.")
+			return nil, fmt.Errorf("upstream explicitly declined the image request")
+		}
+		if rejected := checkChatImageResponse(c, account, &usage, requestID); rejected != nil {
+			return nil, rejected
+		}
 	}
 	respBody, err = normalizeMistralChatResponse(account, respBody, false)
 	if err != nil {

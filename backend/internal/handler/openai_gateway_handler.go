@@ -5495,6 +5495,16 @@ func (h *OpenAIGatewayHandler) handleFailoverExhausted(c *gin.Context, failoverE
 		return
 	}
 	if failoverErr.Reason == service.OpenAIPrompt9900Reason || failoverErr.Reason == service.OpenAIImageTransferReason || failoverErr.Reason == service.OpenAIImageUnverifiedReason {
+		if service.ChatImageFailoverEnabled(c) && failoverErr.ShouldRetryNextAccount() {
+			// The three-attempt case is handled by ChatCompletions itself.
+			// Reaching this fallback means another eligible route was unavailable.
+			if !streamStarted && !c.Writer.Written() {
+				c.Header("Retry-After", "3")
+			}
+			h.handleStreamingAwareErrorWithCode(c, http.StatusServiceUnavailable, "upstream_error", "image_retry_unavailable",
+				"可用上游不足，图片校验未完成。本次请求未扣费，请稍后重试。", streamStarted, false)
+			return
+		}
 		h.writeChatImageRejection(c, string(failoverErr.Reason), failoverErr.ClientMessage, streamStarted)
 		return
 	}

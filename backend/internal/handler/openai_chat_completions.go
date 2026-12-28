@@ -28,6 +28,17 @@ func (h *OpenAIGatewayHandler) writeChatImageRejection(c *gin.Context, code, mes
 	h.handleStreamingAwareErrorWithCode(c, http.StatusTooManyRequests, "rate_limit_error", code, message, streamStarted, false)
 }
 
+func (h *OpenAIGatewayHandler) writeChatImageExhausted(c *gin.Context, suspectedReview, streamStarted bool) {
+	if suspectedReview {
+		// The provider usage pattern is evidence of an anomalous response,
+		// not confirmation of a moderation decision.
+		h.writeChatImageRejection(c, "image_safety_review_suspected",
+			"图片可能触发安全审核，连续三次未能确认图片已正确处理。本次请求未扣费，请检查图片后重试。", streamStarted)
+		return
+	}
+	h.writeChatImageRejection(c, "image_input_retry_exhausted", "Image verification failed on three upstream accounts. Please retry later.", streamStarted)
+}
+
 // ChatCompletions handles OpenAI Chat Completions API requests.
 // POST /v1/chat/completions
 func (h *OpenAIGatewayHandler) ChatCompletions(c *gin.Context) {
@@ -205,6 +216,7 @@ func (h *OpenAIGatewayHandler) ChatCompletions(c *gin.Context) {
 	switchCount := 0
 	var forbiddenBudget grokForbiddenFailoverBudget
 	imageRejections := 0
+	frameReplyRejections := 0
 	profitVetoCount := 0
 	failedAccountIDs := make(map[int64]struct{})
 	sameAccountRetryCount := make(map[int64]int)
@@ -523,8 +535,8 @@ func (h *OpenAIGatewayHandler) ChatCompletions(c *gin.Context) {
 			} else {
 				var failoverErr *service.UpstreamFailoverError
 				if errors.As(err, &failoverErr) {
-					if failoverErr.Reason == service.OpenAIImageUnverifiedReason ||
-						(failoverErr.Reason == service.OpenAIImageTransferReason && failoverErr.NextAccountAction == service.NextAccountStop) {
+					imageError := failoverErr.Reason == service.OpenAIImageUnverifiedReason || failoverErr.Reason == service.OpenAIImageTransferReason
+					if imageError && !failoverErr.ShouldRetryNextAccount() {
 						// Reject the attempt before any 200 or wallet debit. The client
 						// owns retries for explicitly selected, non-streaming keys.
 						if !failoverClientGone(c) && !c.Writer.Written() && !service.IsResponseCommitted(c) {
@@ -533,11 +545,21 @@ func (h *OpenAIGatewayHandler) ChatCompletions(c *gin.Context) {
 						}
 						return
 					}
-					if failoverErr.Reason == service.OpenAIPrompt9900Reason || failoverErr.Reason == service.OpenAIImageTransferReason {
+					if imageError || failoverErr.Reason == service.OpenAIPrompt9900Reason {
 						imageRejections++
-						maxAccountSwitches = min(maxAccountSwitches, switchCount+service.OpenAIImageMaxSwitches)
+						keyFailover := service.ChatImageFailoverEnabled(c)
+						if keyFailover {
+							// Grant only the next image switch. A non-image failure on
+							// the replacement must not inherit an extra retry budget.
+							maxAccountSwitches = switchCount + 1
+						} else {
+							maxAccountSwitches = min(maxAccountSwitches, switchCount+service.OpenAIImageMaxSwitches)
+						}
 						event := "openai_chat_completions.image_transfer_blocked"
-						if failoverErr.Reason == service.OpenAIPrompt9900Reason {
+						if failoverErr.Reason == service.OpenAIImageUnverifiedReason {
+							frameReplyRejections++
+							event = "openai_chat_completions.image_usage_anomaly"
+						} else if failoverErr.Reason == service.OpenAIPrompt9900Reason {
 							event = "openai_chat_completions.prompt_9900_blocked"
 						}
 						reqLog.Warn(event,
@@ -548,9 +570,8 @@ func (h *OpenAIGatewayHandler) ChatCompletions(c *gin.Context) {
 						if imageRejections >= 1+service.OpenAIImageMaxSwitches {
 							// This is our image safeguard, not a provider 429. Do not
 							// feed it into the provider cooldown or retry machinery.
-							if !failoverClientGone(c) && !c.Writer.Written() {
-								const msg = "Image verification failed on three upstream accounts. Please retry later."
-								h.writeChatImageRejection(c, "image_input_retry_exhausted", msg, streamStarted)
+							if !failoverClientGone(c) && !c.Writer.Written() && !service.IsResponseCommitted(c) {
+								h.writeChatImageExhausted(c, keyFailover && frameReplyRejections == imageRejections, streamStarted)
 							}
 							return
 						}
