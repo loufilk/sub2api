@@ -1042,7 +1042,7 @@ func (r *teamRepository) WithdrawFromTeamAtomic(
 		`SELECT owner_user_id, balance::text
 		   FROM teams
 		  WHERE id = $1 AND deleted_at IS NULL
-		  FOR UPDATE`,
+		  FOR NO KEY UPDATE`,
 		teamID,
 	).Scan(&lockedOwnerID, &teamBalRaw); err != nil {
 		if errors.Is(err, sql.ErrNoRows) {
@@ -1096,7 +1096,7 @@ func (r *teamRepository) WithdrawFromTeamAtomic(
 
 	var userStatus string
 	if err := tx.QueryRowContext(ctx,
-		`SELECT status FROM users WHERE id = $1 AND deleted_at IS NULL FOR UPDATE`,
+		`SELECT status FROM users WHERE id = $1 AND deleted_at IS NULL FOR NO KEY UPDATE`,
 		ownerUserID,
 	).Scan(&userStatus); err != nil {
 		if errors.Is(err, sql.ErrNoRows) {

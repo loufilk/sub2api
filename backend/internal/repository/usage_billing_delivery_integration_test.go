@@ -29,7 +29,7 @@ func durableBillingFixture(t *testing.T) (*usageBillingRepository, service.Usage
 		User:   &service.User{ID: user.ID, PasswordHash: "must-not-be-persisted"},
 		APIKey: &service.APIKey{Key: "must-not-be-persisted"},
 	}
-	return &usageBillingRepository{db: db}, cmd, usage, client
+	return &usageBillingRepository{db: db, seedRollupBuckets: true}, cmd, usage, client
 }
 
 func TestUsageBillingDeliveryCrashBeforeExecutionAndTwoWriters(t *testing.T) {
@@ -55,7 +55,9 @@ func TestUsageBillingDeliveryCrashBeforeExecutionAndTwoWriters(t *testing.T) {
 	wg.Wait()
 	close(errs)
 	for err := range errs {
-		require.NoError(t, err)
+		if err != nil {
+			require.ErrorIs(t, err, errStagedDeferred)
+		}
 	}
 	var balance, quota string
 	var logs int
@@ -99,6 +101,10 @@ func TestUsageBillingDeliveryLogFailureRollsBackMoneyAndRecovers(t *testing.T) {
 	require.Equal(t, "pending", state)
 	require.Zero(t, claims)
 	cleanup()
+	_, err = repo.ApplyStagedUsageBilling(ctx, key)
+	require.ErrorIs(t, err, errStagedDeferred)
+	_, err = db.ExecContext(ctx, "UPDATE usage_billing_events SET next_attempt_at=now()")
+	require.NoError(t, err)
 	result, err := (&usageBillingRepository{db: db}).ApplyStagedUsageBilling(ctx, key)
 	require.NoError(t, err)
 	require.True(t, result.Result.Applied)

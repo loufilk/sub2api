@@ -7,6 +7,7 @@ import (
 	"net/http"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -57,7 +58,7 @@ type cleanupRepoStub struct {
 
 type dashboardRepoStub struct {
 	recomputeErr   error
-	recomputeCalls int
+	recomputeCalls atomic.Int32
 }
 
 func (s *dashboardRepoStub) AggregateRange(ctx context.Context, start, end time.Time) error {
@@ -65,7 +66,7 @@ func (s *dashboardRepoStub) AggregateRange(ctx context.Context, start, end time.
 }
 
 func (s *dashboardRepoStub) RecomputeRange(ctx context.Context, start, end time.Time) error {
-	s.recomputeCalls++
+	s.recomputeCalls.Add(1)
 	return s.recomputeErr
 }
 
@@ -434,7 +435,7 @@ func TestUsageCleanupServiceExecuteTaskFailed(t *testing.T) {
 	longMsg := strings.Repeat("x", 600)
 	repo := &cleanupRepoStub{
 		deleteQueue: []cleanupDeleteResponse{
-			{err: errors.New(longMsg)},
+			{deleted: 3}, {deleted: 2, err: errors.New(longMsg)},
 		},
 	}
 	cfg := &config.Config{UsageCleanup: config.UsageCleanupConfig{Enabled: true, BatchSize: 3}}
@@ -454,6 +455,8 @@ func TestUsageCleanupServiceExecuteTaskFailed(t *testing.T) {
 	require.Len(t, repo.markFailed, 1)
 	require.Equal(t, int64(11), repo.markFailed[0].taskID)
 	require.Equal(t, 500, len(repo.markFailed[0].errMsg))
+	require.EqualValues(t, 5, repo.markFailed[0].deletedRows)
+	require.Equal(t, []cleanupMarkCall{{taskID: 11, deletedRows: 3}, {taskID: 11, deletedRows: 5}}, repo.progressCalls)
 }
 
 func TestUsageCleanupServiceExecuteTaskProgressError(t *testing.T) {
@@ -486,7 +489,7 @@ func TestUsageCleanupServiceExecuteTaskProgressError(t *testing.T) {
 func TestUsageCleanupServiceExecuteTaskDeleteCanceled(t *testing.T) {
 	repo := &cleanupRepoStub{
 		deleteQueue: []cleanupDeleteResponse{
-			{err: context.Canceled},
+			{deleted: 1, err: context.Canceled},
 		},
 	}
 	cfg := &config.Config{UsageCleanup: config.UsageCleanupConfig{Enabled: true, BatchSize: 2}}
@@ -505,6 +508,7 @@ func TestUsageCleanupServiceExecuteTaskDeleteCanceled(t *testing.T) {
 	defer repo.mu.Unlock()
 	require.Empty(t, repo.markSucceeded)
 	require.Empty(t, repo.markFailed)
+	require.Equal(t, []cleanupMarkCall{{taskID: 12, deletedRows: 1}}, repo.progressCalls)
 }
 
 func TestUsageCleanupServiceExecuteTaskContextCanceled(t *testing.T) {
@@ -580,7 +584,7 @@ func TestUsageCleanupServiceExecuteTaskDashboardRecomputeError(t *testing.T) {
 	repo.mu.Lock()
 	defer repo.mu.Unlock()
 	require.Len(t, repo.markSucceeded, 1)
-	require.Eventually(t, func() bool { return dashboardRepo.recomputeCalls == 1 }, time.Second, 10*time.Millisecond)
+	require.Eventually(t, func() bool { return dashboardRepo.recomputeCalls.Load() == 1 }, time.Second, 10*time.Millisecond)
 }
 
 func TestUsageCleanupServiceExecuteTaskDashboardRecomputeSuccess(t *testing.T) {
@@ -608,7 +612,7 @@ func TestUsageCleanupServiceExecuteTaskDashboardRecomputeSuccess(t *testing.T) {
 	repo.mu.Lock()
 	defer repo.mu.Unlock()
 	require.Len(t, repo.markSucceeded, 1)
-	require.Eventually(t, func() bool { return dashboardRepo.recomputeCalls == 1 }, time.Second, 10*time.Millisecond)
+	require.Eventually(t, func() bool { return dashboardRepo.recomputeCalls.Load() == 1 }, time.Second, 10*time.Millisecond)
 }
 
 func TestUsageCleanupServiceExecuteTaskCanceled(t *testing.T) {

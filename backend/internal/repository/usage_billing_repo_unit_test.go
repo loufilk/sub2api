@@ -116,13 +116,14 @@ func TestApplyUsageBillingEffects_DeletedAPIKeyStillBillsBalance(t *testing.T) {
 	mock.ExpectQuery(conditionalBalanceDeductSQL).
 		WithArgs(10.0, int64(42)).
 		WillReturnRows(sqlmock.NewRows([]string{"balance"}).AddRow(90.0))
+	expectNoAutoCreditConfig(mock)
+	expectBillingKeyLocks(mock)
 	mock.ExpectQuery(apiKeyQuotaIncrementSQL).
 		WithArgs(10.0, int64(7), service.StatusAPIKeyActive, service.StatusAPIKeyQuotaExhausted).
 		WillReturnError(sql.ErrNoRows)
 	mock.ExpectExec(apiKeyRateLimitIncrementSQL).
 		WithArgs(10.0, int64(7)).
 		WillReturnResult(sqlmock.NewResult(0, 0))
-	expectNoAutoCreditConfig(mock)
 	mock.ExpectCommit()
 
 	result := &service.UsageBillingApplyResult{Applied: true}
@@ -153,13 +154,13 @@ func TestApplyUsageBillingEffects_DeletedAccountStillBillsBalance(t *testing.T) 
 	mock.ExpectQuery(conditionalBalanceDeductSQL).
 		WithArgs(10.0, int64(42)).
 		WillReturnRows(sqlmock.NewRows([]string{"balance"}).AddRow(90.0))
-	mock.ExpectQuery(accountQuotaIncrementSQL).
-		WithArgs(4.0, int64(9)).
-		WillReturnRows(sqlmock.NewRows(accountQuotaStateColumns))
-	mock.ExpectQuery(accountQuotaIncrementSQL).
-		WithArgs(4.0, int64(9)).
-		WillReturnRows(sqlmock.NewRows(accountQuotaStateColumns))
 	expectNoAutoCreditConfig(mock)
+	mock.ExpectQuery(accountQuotaIncrementSQL).
+		WithArgs(4.0, int64(9)).
+		WillReturnRows(sqlmock.NewRows(accountQuotaStateColumns))
+	mock.ExpectQuery(accountQuotaIncrementSQL).
+		WithArgs(4.0, int64(9)).
+		WillReturnRows(sqlmock.NewRows(accountQuotaStateColumns))
 	mock.ExpectCommit()
 
 	result := &service.UsageBillingApplyResult{Applied: true}
@@ -491,4 +492,9 @@ func TestReleaseUsageBillingBatchImageBalance_SkipsWhenHoldNeverReserved(t *test
 func expectNoAutoCreditConfig(mock sqlmock.Sqlmock) {
 	mock.ExpectQuery("SELECT balance::text,status FROM users").WithArgs(int64(42)).WillReturnRows(sqlmock.NewRows([]string{"balance", "status"}).AddRow("90.00000000", "active"))
 	mock.ExpectQuery("UPDATE auto_credit_config SET debit_epoch").WillReturnRows(sqlmock.NewRows([]string{"debit_epoch"}))
+}
+
+func expectBillingKeyLocks(mock sqlmock.Sqlmock) {
+	mock.ExpectExec("FROM oauth_app_grants g .*ORDER BY g.id FOR UPDATE").WillReturnResult(sqlmock.NewResult(0, 0))
+	mock.ExpectExec("SELECT k.id FROM api_keys k .*ORDER BY k.id FOR NO KEY UPDATE OF k").WillReturnResult(sqlmock.NewResult(0, 1))
 }

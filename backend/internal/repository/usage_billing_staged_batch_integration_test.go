@@ -109,6 +109,13 @@ func TestStagedBillingBatchFailureRollsBackAllEffects(t *testing.T) {
 	require.Equal(t, 1, attempts)
 	require.True(t, retry.After(time.Now().Add(29*time.Second)))
 	cleanup()
+	delayed, err := repo.applyStagedUsageBillingBatch(ctx, strconv.FormatInt(cmd.UserID, 10), keys)
+	require.NoError(t, err)
+	for _, v := range delayed {
+		require.Same(t, deferredStagedResult, v)
+	}
+	_, err = repo.db.ExecContext(ctx, "UPDATE usage_billing_events SET next_attempt_at=now()")
+	require.NoError(t, err)
 	// Repeated keys inside a batch are only settled and notified once.
 	keys = append(keys, keys[0])
 	out, err := repo.applyStagedUsageBillingBatch(ctx, strconv.FormatInt(cmd.UserID, 10), keys)

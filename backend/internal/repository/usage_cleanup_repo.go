@@ -13,6 +13,7 @@ import (
 	dbusagecleanuptask "github.com/Wei-Shaw/sub2api/ent/usagecleanuptask"
 	"github.com/Wei-Shaw/sub2api/internal/pkg/pagination"
 	"github.com/Wei-Shaw/sub2api/internal/service"
+	"github.com/lib/pq"
 )
 
 type usageCleanupRepository struct {
@@ -294,35 +295,79 @@ func (r *usageCleanupRepository) DeleteUsageLogsBatch(ctx context.Context, filte
 	if whereClause == "" {
 		return 0, fmt.Errorf("cleanup filters missing time range")
 	}
+	var total int64
+	for total < int64(limit) {
+		remaining := limit - int(total)
+		n, full, err := r.deleteUsageTargets(ctx, whereClause, args, remaining)
+		if err != nil {
+			return total, err
+		}
+		total += n
+		// A concurrent delete may have removed part of a full target page.
+		// A short DELETE alone does not establish that the scan is complete.
+		if !full {
+			break
+		}
+	}
+	return total, nil
+}
+
+func (r *usageCleanupRepository) deleteUsageTargets(ctx context.Context, whereClause string, args []any, limit int) (int64, bool, error) {
 	args = append(args, limit)
-	// usage_logs 的行级触发器按被删记录的日期使分组日桶失效。
-	query := fmt.Sprintf(`
-		WITH target AS (
-			SELECT id
-			FROM usage_logs
-			WHERE %s
-			ORDER BY created_at ASC, id ASC
-			LIMIT $%d
-		)
-		DELETE FROM usage_logs
-		WHERE id IN (SELECT id FROM target)
-		RETURNING created_at
-	`, whereClause, len(args))
-
-	rows, err := r.sql.QueryContext(ctx, query, args...)
+	// Pin the exact rows before taking the bucket barriers. Recheck all
+	// filters on DELETE and never expand the set to a new bucket.
+	db, ok := r.sql.(*sql.DB)
+	if !ok {
+		return 0, false, errors.New("cleanup requires a database pool")
+	}
+	target := fmt.Sprintf(`SELECT id,created_at FROM usage_logs WHERE %s
+        ORDER BY created_at ASC,id ASC LIMIT $%d`, whereClause, len(args))
+	rows, err := db.QueryContext(ctx, target, args...)
 	if err != nil {
-		return 0, err
+		return 0, false, err
 	}
-	defer func() { _ = rows.Close() }()
-
-	var deleted int64
+	defer rows.Close()
+	var ids []int64
+	var times []time.Time
 	for rows.Next() {
-		deleted++
+		var id int64
+		var at time.Time
+		if err = rows.Scan(&id, &at); err != nil {
+			return 0, false, err
+		}
+		ids = append(ids, id)
+		times = append(times, at)
 	}
-	if err := rows.Err(); err != nil {
-		return 0, err
+	if err = rows.Err(); err != nil || len(ids) == 0 {
+		return 0, false, err
 	}
-	return deleted, nil
+	tx, err := beginRollupTx(ctx, db, rollupTimesSQL, pq.Array(times))
+	if err != nil {
+		return 0, false, err
+	}
+	defer tx.Rollback()
+	args[len(args)-1] = pq.Array(ids)
+	args = append(args, pq.Array(times))
+	query := fmt.Sprintf(`WITH target AS (
+        SELECT id,created_at FROM unnest($%d::bigint[],$%d::timestamptz[]) AS t(id,created_at))
+        DELETE FROM usage_logs WHERE %s AND (id,created_at) IN (SELECT id,created_at FROM target)
+        RETURNING created_at`, len(args)-1, len(args), whereClause)
+	deleted, err := tx.QueryContext(ctx, query, args...)
+	if err != nil {
+		return 0, false, err
+	}
+	defer deleted.Close()
+	var n int64
+	for deleted.Next() {
+		n++
+	}
+	if err = deleted.Err(); err != nil {
+		return 0, false, err
+	}
+	if err = tx.Commit(); err != nil {
+		return 0, false, err
+	}
+	return n, len(ids) == limit, nil
 }
 
 func buildUsageCleanupWhere(filters service.UsageCleanupFilters) (string, []any) {

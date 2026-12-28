@@ -10,6 +10,8 @@ import (
 	"strings"
 	"time"
 
+	"entgo.io/ent/dialect"
+
 	dbent "github.com/Wei-Shaw/sub2api/ent"
 	"github.com/Wei-Shaw/sub2api/ent/authidentity"
 	"github.com/Wei-Shaw/sub2api/ent/authidentitychannel"
@@ -553,6 +555,12 @@ func (s *adminServiceImpl) listUserAPIKeysForDeletion(ctx context.Context, userI
 }
 
 func (s *adminServiceImpl) deleteUserWithAPIKeys(ctx context.Context, userID int64, apiKeys []APIKey) error {
+	// Wallet deletion must acquire the user lock before any managed grant or key.
+	if tx := dbent.TxFromContext(ctx); tx != nil && tx.Client().Driver().Dialect() == dialect.Postgres {
+		if _, err := tx.Client().ExecContext(ctx, "SELECT id FROM users WHERE id=$1 FOR UPDATE", userID); err != nil {
+			return err
+		}
+	}
 	if s.apiKeyRepo != nil {
 		for _, key := range apiKeys {
 			if key.ID <= 0 {

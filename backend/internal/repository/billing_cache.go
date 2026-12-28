@@ -8,9 +8,11 @@ import (
 	"math/rand/v2"
 	"strconv"
 	"strings"
+	"sync/atomic"
 	"time"
 
 	"github.com/Wei-Shaw/sub2api/internal/service"
+	"github.com/google/uuid"
 	"github.com/redis/go-redis/v9"
 )
 
@@ -73,14 +75,32 @@ const (
 )
 
 var (
+	populateBalanceScript = redis.NewScript(`
+        if ARGV[3] == 'populate' and redis.call('EXISTS', KEYS[1], KEYS[2]) ~= 0 then return 0 end
+        -- A global sequence prevents reusing a version after eviction.
+        redis.call('INCR', KEYS[4])
+        redis.call('SET', KEYS[3], redis.call('GET', KEYS[4]), 'EX', ARGV[2])
+        redis.call('SET', KEYS[1], ARGV[1], 'EX', ARGV[2])
+        return 1
+    `)
+	invalidateBalanceScript = redis.NewScript(`
+        redis.call('SET', KEYS[2], 1, 'EX', 10)
+        return redis.call('DEL', KEYS[1], KEYS[3])
+    `)
 	deductBalanceScript = redis.NewScript(`
+		-- The same token travels with EVALSHA, EVAL and every transport retry.
+		if not redis.call('SET', KEYS[2], '1', 'NX', 'EX', 300) then return 0 end
 		local current = redis.call('GET', KEYS[1])
-		if current == false then
+		if current == false or (ARGV[3] and (ARGV[3] == '0' or redis.call('GET', KEYS[4]) ~= ARGV[3])) then
+            redis.call('DEL', KEYS[1])
+            if KEYS[4] then redis.call('DEL', KEYS[4]) end
+            redis.call('SET', KEYS[3], 1, 'EX', 10)
 			return 0
 		end
 		local newVal = tonumber(current) - tonumber(ARGV[1])
 		redis.call('SET', KEYS[1], newVal)
 		redis.call('EXPIRE', KEYS[1], ARGV[2])
+        if KEYS[4] then redis.call('EXPIRE', KEYS[4], ARGV[2]) end
 		return 1
 	`)
 
@@ -137,6 +157,7 @@ var (
 )
 
 type billingCache struct {
+	quotaInvalidationHook    atomic.Pointer[func(int64, string)]
 	rdb                      *redis.Client
 	inflightAggregationEpoch string
 }
@@ -155,13 +176,48 @@ func (c *billingCache) GetUserBalance(ctx context.Context, userID int64) (float6
 }
 
 func (c *billingCache) SetUserBalance(ctx context.Context, userID int64, balance float64) error {
-	key := billingBalanceKey(userID)
-	return c.rdb.Set(ctx, key, balance, jitteredTTL()).Err()
+	return c.writeBalance(ctx, userID, balance, "set")
+}
+
+func balanceFenceKey(userID int64) string { return fmt.Sprintf("billing:balance:fence:%d", userID) }
+
+func (c *billingCache) PopulateUserBalance(ctx context.Context, userID int64, balance float64) error {
+	return c.writeBalance(ctx, userID, balance, "populate")
+}
+
+func balanceVersionKey(userID int64) string { return fmt.Sprintf("billing:balance:ver:%d", userID) }
+
+func (c *billingCache) writeBalance(ctx context.Context, userID int64, balance float64, mode string) error {
+	return populateBalanceScript.Run(ctx, c.rdb, []string{billingBalanceKey(userID), balanceFenceKey(userID), balanceVersionKey(userID), "billing:balance:sequence"}, balance, int(jitteredTTL().Seconds()), mode).Err()
+}
+
+func (c *billingCache) ObserveBalanceCacheVersion(ctx context.Context, userID int64) int64 {
+	values, err := c.rdb.MGet(ctx, billingBalanceKey(userID), balanceVersionKey(userID)).Result()
+	if err != nil || values[0] == nil || values[1] == nil {
+		return 0
+	}
+	raw, _ := values[1].(string)
+	version, err := strconv.ParseInt(raw, 10, 64)
+	if err != nil || version < 1 {
+		return 0
+	}
+	return version
 }
 
 func (c *billingCache) DeductUserBalance(ctx context.Context, userID int64, amount float64) error {
-	key := billingBalanceKey(userID)
-	_, err := deductBalanceScript.Run(ctx, c.rdb, []string{key}, amount, int(jitteredTTL().Seconds())).Result()
+	return c.deductBalance(ctx, userID, amount, nil)
+}
+
+func (c *billingCache) DeductUserBalanceWithVersion(ctx context.Context, userID int64, amount float64, version int64) error {
+	return c.deductBalance(ctx, userID, amount, &version)
+}
+
+func (c *billingCache) deductBalance(ctx context.Context, userID int64, amount float64, version *int64) error {
+	args := []any{amount, int(jitteredTTL().Seconds())}
+	if version != nil {
+		args = append(args, *version)
+	}
+	_, err := deductBalanceScript.Run(ctx, c.rdb, []string{billingBalanceKey(userID), "billing:deduct_once:" + uuid.NewString(), balanceFenceKey(userID), balanceVersionKey(userID)}, args...).Result()
 	if err != nil && !errors.Is(err, redis.Nil) {
 		log.Printf("Warning: deduct balance cache failed for user %d: %v", userID, err)
 		return err
@@ -171,7 +227,7 @@ func (c *billingCache) DeductUserBalance(ctx context.Context, userID int64, amou
 
 func (c *billingCache) InvalidateUserBalance(ctx context.Context, userID int64) error {
 	key := billingBalanceKey(userID)
-	return c.rdb.Del(ctx, key).Err()
+	return invalidateBalanceScript.Run(ctx, c.rdb, []string{key, balanceFenceKey(userID), balanceVersionKey(userID)}).Err()
 }
 
 func (c *billingCache) GetSubscriptionCache(ctx context.Context, userID, groupID int64) (*service.SubscriptionCacheData, error) {
@@ -328,6 +384,33 @@ func (c *billingCache) GetAPIKeyRateLimit(ctx context.Context, keyID int64) (*se
 	return data, nil
 }
 
+// The hash tag keeps the short-lived fill token in the snapshot's slot.
+// A missing or expired token must never authorize a delayed SQL result.
+func rateLimitFillKey(key string) string { return "{" + key + "}:fill" }
+
+var fillRateLimitScript = redis.NewScript(`
+	if redis.call('GET', KEYS[2]) ~= ARGV[1] then return 0 end
+	redis.call('DEL', KEYS[2])
+	if redis.call('EXISTS', KEYS[1]) ~= 0 then return 0 end
+	redis.call('HSET', KEYS[1], 'usage_5h', ARGV[3], 'usage_1d', ARGV[4], 'usage_7d', ARGV[5],
+		'window_5h', ARGV[6], 'window_1d', ARGV[7], 'window_7d', ARGV[8])
+	redis.call('EXPIRE', KEYS[1], ARGV[2])
+	return 1
+`)
+
+func (c *billingCache) BeginAPIKeyRateLimitFill(ctx context.Context, keyID int64) func(*service.APIKeyRateLimitCacheData) {
+	key := billingRateLimitKey(keyID)
+	token := uuid.NewString()
+	guard := rateLimitFillKey(key)
+	if ok, err := c.rdb.SetNX(ctx, guard, token, 15*time.Second).Result(); err != nil || !ok {
+		return nil
+	}
+	return func(data *service.APIKeyRateLimitCacheData) {
+		_ = fillRateLimitScript.Run(ctx, c.rdb, []string{key, guard}, token, int(rateLimitCacheTTL.Seconds()),
+			data.Usage5h, data.Usage1d, data.Usage7d, data.Window5h, data.Window1d, data.Window7d).Err()
+	}
+}
+
 func (c *billingCache) SetAPIKeyRateLimit(ctx context.Context, keyID int64, data *service.APIKeyRateLimitCacheData) error {
 	if data == nil {
 		return nil
@@ -368,7 +451,7 @@ func (c *billingCache) UpdateAPIKeyRateLimitUsage(ctx context.Context, keyID int
 
 func (c *billingCache) InvalidateAPIKeyRateLimit(ctx context.Context, keyID int64) error {
 	key := billingRateLimitKey(keyID)
-	return c.rdb.Del(ctx, key).Err()
+	return c.rdb.Del(ctx, key, rateLimitFillKey(key)).Err()
 }
 
 // ============================================
@@ -464,7 +547,13 @@ func (c *billingCache) setPlatformQuotaCache(ctx context.Context, key string, en
 		return nil
 	}
 	pipe := c.rdb.TxPipeline()
+	pipe.HSet(ctx, key, platformQuotaFields(entry)...)
+	pipe.Expire(ctx, key, ttl)
+	_, err := pipe.Exec(ctx)
+	return err
+}
 
+func platformQuotaFields(entry *service.UserPlatformQuotaCacheEntry) []any {
 	// 浮点可空字段：nil → 空字符串（读取时 parseFloatPtr 返回 nil，表示无限额）
 	fmtFloatPtr := func(p *float64) string {
 		if p == nil {
@@ -480,7 +569,7 @@ func (c *billingCache) setPlatformQuotaCache(ctx context.Context, key string, en
 		return strconv.FormatInt(p.Unix(), 10)
 	}
 
-	pipe.HSet(ctx, key,
+	return []any{
 		"daily_usage", entry.DailyUsageUSD,
 		"weekly_usage", entry.WeeklyUsageUSD,
 		"monthly_usage", entry.MonthlyUsageUSD,
@@ -492,14 +581,18 @@ func (c *billingCache) setPlatformQuotaCache(ctx context.Context, key string, en
 		"daily_window_start", fmtTimePtr(entry.DailyWindowStart),
 		"weekly_window_start", fmtTimePtr(entry.WeeklyWindowStart),
 		"monthly_window_start", fmtTimePtr(entry.MonthlyWindowStart),
-	)
-	pipe.Expire(ctx, key, ttl)
-	_, err := pipe.Exec(ctx)
-	return err
+	}
+}
+
+func (c *billingCache) RegisterQuotaInvalidationHook(hook func(int64, string)) {
+	c.quotaInvalidationHook.Store(&hook)
 }
 
 func (c *billingCache) DeleteUserPlatformQuotaCache(ctx context.Context, userID int64, platform string) error {
-	return c.rdb.Del(ctx, userPlatformQuotaCacheKey(userID, platform), durablePlatformQuotaCacheKey(userID, platform)).Err()
+	if hook := c.quotaInvalidationHook.Load(); hook != nil && *hook != nil {
+		(*hook)(userID, platform)
+	}
+	return invalidateQuota.Run(ctx, c.rdb, []string{durablePlatformQuotaCacheKey(userID, platform), quotaFenceKey(userID, platform), userPlatformQuotaCacheKey(userID, platform)}).Err()
 }
 
 // updateUserPlatformQuotaUsageScript 缓存累加：EXISTS + schema_version 双重守卫。

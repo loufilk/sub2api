@@ -7,6 +7,7 @@ import (
 	"net/http/httptest"
 	"sync"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/Wei-Shaw/sub2api/internal/config"
@@ -87,10 +88,11 @@ type handlerInflightCache struct {
 	mu      sync.Mutex
 	balance float64
 	res     map[string]float64
+	expires map[string]time.Time
 }
 
 func newHandlerInflightCache(balance float64) *handlerInflightCache {
-	return &handlerInflightCache{balance: balance, res: map[string]float64{}}
+	return &handlerInflightCache{balance: balance, res: map[string]float64{}, expires: map[string]time.Time{}}
 }
 
 func (m *handlerInflightCache) GetUserBalance(context.Context, int64) (float64, error) {
@@ -103,9 +105,10 @@ func (m *handlerInflightCache) GetUserPlatformQuotaCache(context.Context, int64,
 	return nil, false, nil
 }
 
-func (m *handlerInflightCache) ReserveInflightBalance(_ context.Context, _ int64, id string, amount, balance float64, _ time.Duration) (bool, float64, error) {
+func (m *handlerInflightCache) ReserveInflightBalance(_ context.Context, _ int64, id string, amount, balance float64, ttl time.Duration) (bool, float64, error) {
 	m.mu.Lock()
 	defer m.mu.Unlock()
+	m.expire()
 	sum := 0.0
 	for _, v := range m.res {
 		sum += v
@@ -114,6 +117,7 @@ func (m *handlerInflightCache) ReserveInflightBalance(_ context.Context, _ int64
 		return false, sum, nil
 	}
 	m.res[id] = amount
+	m.expires[id] = time.Now().Add(ttl)
 	return true, sum, nil
 }
 
@@ -121,13 +125,24 @@ func (m *handlerInflightCache) ReleaseInflightBalance(_ context.Context, _ int64
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	delete(m.res, id)
+	delete(m.expires, id)
 	return nil
 }
 
 func (m *handlerInflightCache) count() int {
 	m.mu.Lock()
 	defer m.mu.Unlock()
+	m.expire()
 	return len(m.res)
+}
+
+func (m *handlerInflightCache) expire() {
+	for id, at := range m.expires {
+		if !time.Now().Before(at) {
+			delete(m.expires, id)
+			delete(m.res, id)
+		}
+	}
 }
 
 func TestWrapUsageRecordTaskContext_HandsReservationToBillingTask(t *testing.T) {
@@ -201,4 +216,50 @@ func TestWebSearch_RejectsWhenInflightExceedsBalance(t *testing.T) {
 	require.NotEqual(t, http.StatusOK, w.Code)
 	require.Contains(t, w.Body.String(), "balance")
 	require.Equal(t, 1, cache.count(), "rejected request must not leave a reservation behind")
+}
+
+type unknownUsageSettlement struct {
+	service.UsageBillingRepository
+	service.DurableUsageBillingRepository
+}
+
+func (unknownUsageSettlement) ApplyUsage(context.Context, *service.UsageBillingCommand, *service.UsageLog) (*service.UsageBillingRecovery, error) {
+	return nil, service.ErrUsageBillingOutcomeUnknown
+}
+
+func TestWrapUsageRecordTaskContext_UnknownSettlementRetainsReservation(t *testing.T) {
+	cache := newHandlerInflightCache(1)
+	cfg := &config.Config{}
+	cfg.Default.RateMultiplier = 1
+	cfg.Billing.InflightReservation = config.InflightReservationConfig{Enabled: true, TTLSeconds: 60}
+	billing := service.NewBillingCacheService(cache, nil, nil, nil, nil, nil, cfg, nil)
+	t.Cleanup(billing.Stop)
+	gw := service.NewGatewayService(
+		nil, nil, nil, unknownUsageSettlement{}, nil, nil, nil, nil, cfg,
+		nil, nil, service.NewBillingService(cfg, nil), nil, billing, nil, nil,
+		&service.DeferredService{}, nil, nil, nil, nil, nil, nil, nil, nil, nil, nil, nil,
+	)
+	synctest.Test(t, func(t *testing.T) {
+		user := &service.User{ID: 5, Balance: 1}
+		res, err := billing.ReserveInflight(t.Context(), user, nil, nil, .9)
+		require.NoError(t, err)
+		require.NotNil(t, res)
+		parent := service.WithInflightReservation(t.Context(), res)
+		task, _ := wrapUsageRecordTaskContext(parent, func(ctx context.Context) {
+			require.Same(t, res, service.InflightReservationFromContext(ctx))
+			err := gw.RecordUsage(ctx, &service.RecordUsageInput{
+				User: user, APIKey: &service.APIKey{ID: 7, UserID: user.ID, User: user},
+				Account: &service.Account{ID: 9, Platform: service.PlatformAnthropic, Type: service.AccountTypeAPIKey},
+				Result:  &service.ForwardResult{RequestID: "unknown", Model: "claude-sonnet-4.5", Usage: service.ClaudeUsage{InputTokens: 100}},
+			})
+			require.ErrorIs(t, err, service.ErrUsageBillingOutcomeUnknown)
+		})
+		res.HandlerDone()
+		task(context.Background())
+		require.Equal(t, 1, cache.count())
+		time.Sleep(59 * time.Second)
+		require.Equal(t, 1, cache.count())
+		time.Sleep(time.Second)
+		require.Zero(t, cache.count())
+	})
 }

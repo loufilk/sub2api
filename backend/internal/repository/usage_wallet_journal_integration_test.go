@@ -74,6 +74,9 @@ func TestWalletJournalIndependentPoolAndMergedSettlement(t *testing.T) {
 	rec, err := repo.ApplyUsage(bounded, &cmd, &usage)
 	require.NoError(t, err)
 	require.True(t, rec.Settled && rec.Result.Applied && rec.Result.BalanceQueued)
+	// This fixture calls ApplyUsage directly and has no cache to synchronize.
+	require.EqualValues(t, 1, service.UsageBillingFailureStats().PostgresJournal.Pending)
+	rec.AcknowledgeCache(nil)
 	require.NoError(t, conn.Close())
 	r.db.SetMaxOpenConns(32)
 
@@ -97,7 +100,9 @@ func TestWalletJournalIndependentPoolAndMergedSettlement(t *testing.T) {
 			}
 			if rec == nil || !rec.Settled || !rec.Result.Applied || !rec.Result.BalanceQueued {
 				failures <- fmt.Errorf("invalid receipt %d", i)
+				return
 			}
+			rec.AcknowledgeCache(nil)
 		})
 	}
 	close(gate)
@@ -159,6 +164,7 @@ func TestWalletJournalFailedIntakeFallsBackAndDrainsAfterRestart(t *testing.T) {
 	require.NoError(t, err)
 	require.True(t, rec.Settled)
 	require.False(t, rec.Result.Applied)
+	rec.AcknowledgeCache(nil)
 	require.Eventually(t, func() bool {
 		var ok bool
 		return r.db.QueryRowContext(ctx, `SELECT balance=99 AND
@@ -283,6 +289,7 @@ func TestWalletJournalLostIntakeCommitReplyBothStoresReplayOnce(t *testing.T) {
 	require.NoError(t, err)
 	require.True(t, rec.Settled)
 	require.False(t, rec.Result.Applied)
+	rec.AcknowledgeCache(nil)
 	require.Eventually(t, func() bool {
 		var ok bool
 		return r.db.QueryRowContext(ctx, `SELECT balance=99 AND

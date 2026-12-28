@@ -160,6 +160,9 @@ func (r *autoCreditRepository) Save(ctx context.Context, uid, actor int64, p ser
 	if _, _, err = lockAutoCreditUser(ctx, tx, uid); err != nil {
 		return nil, err
 	}
+	if _, err = tx.ExecContext(ctx, creditConsumerFence, uid); err != nil {
+		return nil, err
+	}
 	s, err := readAutoCredit(ctx, tx, uid, "all")
 	if err != nil {
 		return nil, err
@@ -301,7 +304,8 @@ func (r *autoCreditRepository) evaluate(ctx context.Context, uid, keyID int64) (
 	}
 	if keyID > 0 {
 		var allowed bool
-		err = tx.QueryRowContext(ctx, `SELECT status='active' AND (expires_at IS NULL OR expires_at>NOW()) AND (quota<=0 OR quota_used<quota) FROM api_keys WHERE id=$1 AND user_id=$2 AND deleted_at IS NULL FOR UPDATE`, keyID, uid).Scan(&allowed)
+		// Block eligibility changes while allowing usage_logs FK checks (KEY SHARE).
+		err = tx.QueryRowContext(ctx, `SELECT status='active' AND (expires_at IS NULL OR expires_at>NOW()) AND (quota<=0 OR quota_used<quota) FROM api_keys WHERE id=$1 AND user_id=$2 AND deleted_at IS NULL FOR SHARE`, keyID, uid).Scan(&allowed)
 		if errors.Is(err, sql.ErrNoRows) {
 			return nil, service.ErrAPIKeyNotFound
 		}

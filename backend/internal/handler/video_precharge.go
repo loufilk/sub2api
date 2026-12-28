@@ -219,7 +219,7 @@ func (h *OpenAIGatewayHandler) invalidateVideoFunding(ctx context.Context, repo 
 		if c.APIKeyRateLimitCost > 0 {
 			err = errors.Join(err, cache.InvalidateAPIKeyRateLimit(ctx, c.APIKeyID))
 		}
-		if c.PlatformQuotaCost > 0 {
+		if c.PlatformQuotaCost > 0 && v.PlatformQuotaApplied {
 			err = errors.Join(err, cache.InvalidateDurablePlatformQuota(ctx, c.UserID, c.PlatformQuotaPlatform))
 		}
 	}

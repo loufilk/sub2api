@@ -33,6 +33,24 @@ const (
 
 var billingStageNames = [billingStageCount]string{"prepare", "admission", "begin", "dedup", "queue", "effects", "quote", "usage", "commit", "verify", "cache", "apply", "outbox"}
 
+type recoverableBatchFailure struct{ error }
+
+func (e *recoverableBatchFailure) Unwrap() error { return e.error }
+
+// MarkRecoverableBatchFailure distinguishes a rolled-back group of pending
+// events from a definitive conflict on an individual request.
+func MarkRecoverableBatchFailure(err error) error {
+	if err == nil {
+		return nil
+	}
+	return &recoverableBatchFailure{err}
+}
+
+func BillingRemainsRecoverable(err error) bool {
+	var pending *recoverableBatchFailure
+	return errors.As(err, &pending)
+}
+
 type billingFailure struct {
 	stage    BillingStage
 	cause    error

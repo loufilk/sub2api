@@ -10,6 +10,7 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"time"
 
@@ -22,6 +23,9 @@ import (
 // back to the independent SQLite file. Entries contain no request bodies,
 // authentication material or relation objects.
 type usageOutbox struct {
+	// Cache-only retries never reapply money. Keep only quota decisions, keyed
+	// by the immutable journal ticket, until completion or quarantine.
+	settledReceipts sync.Map // ticket ID -> *outboxReceipt
 	// Kept on the primary so its lifetime follows the recovery worker.
 	reserve                                       *usageOutbox
 	intakePausedUntil                             atomic.Int64
@@ -383,7 +387,19 @@ func settleJournalTicket(ctx context.Context, repo UsageSettlementRepository, o 
 	rec, err := repo.ApplyUsage(ctx, cmd, u)
 	switch {
 	case err == nil && rec != nil && rec.Settled:
-		o.update(id, outboxDone, 0)
+		// Persist the cache-only state before returning the receipt. A crash
+		// during finalization leaves a short lease and no monetary replay.
+		if rec.Result.PlatformQuotaEvaluated || rec.Result.APIKeyQuotaExhausted {
+			o.settledReceipts.Store(id, &outboxReceipt{result: rec.Result, at: time.Now()})
+		}
+		o.update(id, outboxCacheOnly, 15*time.Second)
+		rec.cacheAck = func(cacheErr error) {
+			if cacheErr != nil {
+				o.update(id, outboxCacheOnly, 2*time.Second)
+			} else if o.update(id, outboxDone, 0) {
+				o.settledReceipts.Delete(id)
+			}
+		}
 	case BillingReceiptConfirmed(err):
 		o.update(id, outboxCacheOnly, 0)
 	case errors.Is(err, ErrUsageBillingRequestConflict) || err == nil:
@@ -412,12 +428,31 @@ func (o *usageOutbox) due(ctx context.Context) ([]outboxTicket, error) {
 	return out, rows.Err()
 }
 
+func (r *upstreamUsageBillingLanes) HasPlatformQuotaHistory(ctx context.Context, user int64, platform string) (bool, error) {
+	if checker, ok := r.UsageSettlementRepository.(PlatformQuotaHitChecker); ok {
+		return checker.HasPlatformQuotaHistory(ctx, user, platform)
+	}
+	if r.primary != nil {
+		if checker, ok := r.primary.pg.(PlatformQuotaHitChecker); ok {
+			return checker.HasPlatformQuotaHistory(ctx, user, platform)
+		}
+	}
+	return false, nil
+}
+
+// Soft-deleted quota rows still identify wallets where a lost receipt
+// could have recorded quota usage.
+type PlatformQuotaHitChecker interface {
+	HasPlatformQuotaHistory(context.Context, int64, string) (bool, error)
+}
+
 // Restore the exact original command through ApplyUsage: the primary
 // transaction checks both hot and archived claims and owns the wallet merge,
 // token quote, quota changes, and usage insert. No re-pricing on recovery.
 func (o *usageOutbox) replay(ctx context.Context, t outboxTicket, repo UsageSettlementRepository, cache *BillingCacheService, auth APIKeyAuthCacheInvalidator) *outboxWrite {
 	e := decodeWalletTicket(t)
 	if e == nil {
+		o.settledReceipts.Delete(t.id)
 		return outboxTransition(t.id, outboxBlocked, 0)
 	}
 	var rec *UsageBillingRecovery
@@ -425,7 +460,7 @@ func (o *usageOutbox) replay(ctx context.Context, t outboxTicket, repo UsageSett
 	if t.state == outboxPending {
 		rec, err = repo.ApplyUsage(ctx, &e.Command, &e.Usage)
 	}
-	return o.completeWalletReplay(ctx, t, e, rec, err, cache, auth)
+	return o.completeWalletReplay(ctx, t, e, rec, err, repo, cache, auth)
 }
 
 func decodeWalletTicket(t outboxTicket) *outboxEnvelope {
@@ -438,8 +473,9 @@ func decodeWalletTicket(t outboxTicket) *outboxEnvelope {
 	return &e
 }
 
-func (o *usageOutbox) completeWalletReplay(ctx context.Context, t outboxTicket, e *outboxEnvelope, rec *UsageBillingRecovery, err error, cache *BillingCacheService, auth APIKeyAuthCacheInvalidator) *outboxWrite {
+func (o *usageOutbox) completeWalletReplay(ctx context.Context, t outboxTicket, e *outboxEnvelope, rec *UsageBillingRecovery, err error, repo UsageSettlementRepository, cache *BillingCacheService, auth APIKeyAuthCacheInvalidator) *outboxWrite {
 	state := t.state
+	result := UsageBillingApplyResult{APIKeyQuotaExhausted: e.Command.APIKeyQuotaCost > 0}
 	var failure error
 	if state == outboxPending {
 		// Bypass the local writer, never nest tickets. Ownership and fingerprint
@@ -447,7 +483,13 @@ func (o *usageOutbox) completeWalletReplay(ctx context.Context, t outboxTicket, 
 		switch {
 		case BillingReceiptConfirmed(err), err == nil && rec != nil && rec.Settled:
 			state = outboxCacheOnly
+			if err == nil && rec != nil {
+				result.PlatformQuotaEvaluated = rec.Result.PlatformQuotaEvaluated
+				result.PlatformQuotaApplied = rec.Result.PlatformQuotaApplied
+				result.APIKeyQuotaExhausted = result.APIKeyQuotaExhausted || rec.Result.APIKeyQuotaExhausted
+			}
 		case errors.Is(err, ErrUsageBillingRequestConflict), err == nil:
+			o.settledReceipts.Delete(t.id)
 			return outboxTransition(t.id, outboxBlocked, 0)
 		default:
 			failure = err
@@ -456,14 +498,24 @@ func (o *usageOutbox) completeWalletReplay(ctx context.Context, t outboxTicket, 
 	if state == outboxCacheOnly {
 		// A previous process may already have updated the cache. Only invalidate,
 		// even if the durable settlement succeeds for the first time here.
-		result := UsageBillingApplyResult{APIKeyQuotaExhausted: e.Command.APIKeyQuotaCost > 0}
-		failure = invalidateDurableUsageBilling(ctx, &UsageBillingRecovery{Event: e.UsageBillingEvent, Result: result, Settled: true, NeedsCache: true}, cache, auth)
+		if stored, ok := o.settledReceipts.Load(t.id); ok {
+			result = stored.(*outboxReceipt).result
+		}
+		var historyErr error
+		if checker, ok := repo.(PlatformQuotaHitChecker); ok && e.Command.PlatformQuotaCost > 0 && !result.PlatformQuotaEvaluated && !result.PlatformQuotaApplied {
+			result.PlatformQuotaApplied, historyErr = checker.HasPlatformQuotaHistory(ctx, e.Command.UserID, e.Command.PlatformQuotaPlatform)
+		}
+		failure = errors.Join(historyErr, invalidateDurableUsageBilling(ctx, &UsageBillingRecovery{Event: e.UsageBillingEvent, Result: result, Settled: true, NeedsCache: true}, cache, auth))
 	}
 	if failure != nil {
+		if state == outboxCacheOnly && (result.PlatformQuotaEvaluated || result.APIKeyQuotaExhausted) {
+			o.settledReceipts.LoadOrStore(t.id, &outboxReceipt{result: result, at: time.Now()})
+		}
 		o.retryErrors.Add(1)
 		delay := time.Second << min(t.attempts, 8)
 		return outboxTransition(t.id, state, delay)
 	}
+	o.settledReceipts.Delete(t.id)
 	return outboxTransition(t.id, outboxDone, 0)
 }
 
@@ -482,6 +534,20 @@ func (o *usageOutbox) finishReplays(changes []*outboxWrite) bool {
 		}
 	}
 	return true
+}
+
+type outboxReceipt struct {
+	result UsageBillingApplyResult
+	at     time.Time
+}
+
+func (o *usageOutbox) sweepReceipts(now time.Time) {
+	o.settledReceipts.Range(func(id, value any) bool {
+		if now.Sub(value.(*outboxReceipt).at) > 15*time.Minute {
+			o.settledReceipts.CompareAndDelete(id, value)
+		}
+		return true
+	})
 }
 
 const localRecoveryPageSize = 32
@@ -544,6 +610,7 @@ func (p *UsageRecordWorkerPool) startJournalRecovery(ctx context.Context, o *usa
 		defer tick.Stop()
 		cycles := 0
 		for {
+			o.sweepReceipts(time.Now())
 			cycle, stop := context.WithTimeout(ctx, 5*time.Second)
 			if o.pg != nil {
 				o.recoverPostgres(cycle, cache, auth)

@@ -16,7 +16,7 @@ func applyTeamBatchImageMoney(ctx context.Context, tx *sql.Tx, c *service.BatchI
 	}
 	team := *c.TeamID
 	var balance, frozen float64
-	if err := tx.QueryRowContext(ctx, "SELECT balance,frozen_balance FROM teams WHERE id=$1 AND deleted_at IS NULL FOR UPDATE", team).Scan(&balance, &frozen); err != nil {
+	if err := tx.QueryRowContext(ctx, "SELECT balance,frozen_balance FROM teams WHERE id=$1 AND deleted_at IS NULL FOR NO KEY UPDATE", team).Scan(&balance, &frozen); err != nil {
 		return nil, err
 	}
 	var owner int64

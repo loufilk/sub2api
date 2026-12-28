@@ -79,6 +79,9 @@ func (h *GatewayHandler) syncSelectionEffectiveGroup(
 	nextCtx := baseCtx
 	if selection.SelectionCtx != nil {
 		nextCtx = selection.SelectionCtx
+		if res := service.InflightReservationFromContext(baseCtx); res != nil && service.InflightReservationFromContext(nextCtx) == nil {
+			nextCtx = service.WithInflightReservation(nextCtx, res)
+		}
 	}
 	if c != nil && c.Request != nil {
 		c.Request = c.Request.WithContext(nextCtx)

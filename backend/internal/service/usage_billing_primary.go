@@ -168,6 +168,7 @@ func (o *usageOutbox) recoverWalletPage(ctx context.Context, tickets []WalletTic
 		w.ticket = outboxTicket{id: t.ID, state: t.State, attempts: t.Attempts, created: t.CreatedMS, request: t.RequestID, apiKey: t.APIKeyID, fingerprint: t.Fingerprint, payload: t.Payload}
 		w.envelope = decodeWalletTicket(w.ticket)
 		if w.envelope == nil {
+			o.settledReceipts.Delete(t.ID)
 			changes[i] = outboxTransition(t.ID, outboxBlocked, 0)
 			continue
 		}
@@ -208,7 +209,7 @@ func (o *usageOutbox) recoverWalletPage(ctx context.Context, tickets []WalletTic
 		if w.call.Event == nil && (w.ticket.state == outboxPending || ctx.Err() != nil) {
 			return
 		}
-		changes[i] = o.completeWalletReplay(ctx, w.ticket, w.envelope, w.call.Receipt, w.call.Err, cache, auth)
+		changes[i] = o.completeWalletReplay(ctx, w.ticket, w.envelope, w.call.Receipt, w.call.Err, o.pg, cache, auth)
 	})
 	ready := changes[:0]
 	for _, x := range changes {

@@ -64,3 +64,28 @@ func TestUsageRecoveryCacheFailureDoesNotStopAnotherEventOrReplayDeltas(t *testi
 		// path only invalidates, under both legacy flusher configurations.
 	}
 }
+
+type quarantineRecoveryRepo struct {
+	*recoveryCacheRepo
+	scanErr error
+}
+
+func (r *quarantineRecoveryRepo) PendingUsageBilling(ctx context.Context, limit int) ([]UsageBillingEventKey, error) {
+	keys, _ := r.recoveryCacheRepo.PendingUsageBilling(ctx, limit)
+	return keys, r.scanErr
+}
+
+func TestUsageBillingQuarantineFailureStillProcessesHealthyKeys(t *testing.T) {
+	cause := errors.New("write unavailable")
+	repo := &quarantineRecoveryRepo{recoveryCacheRepo: &recoveryCacheRepo{seen: map[string]bool{}}, scanErr: cause}
+	cache := &BillingCacheService{cache: &recoveryCacheFailure{}, cfg: &config.Config{}}
+	require.ErrorIs(t, recoverUsageBillingBatch(t.Context(), repo, cache, nil), cause)
+	require.Empty(t, repo.seen)
+	repo.scanErr = errors.Join(ErrUsageBillingQuarantine, cause)
+	err := recoverUsageBillingBatch(t.Context(), repo, cache, nil)
+	require.ErrorIs(t, err, ErrUsageBillingQuarantine)
+	require.ErrorIs(t, err, cause)
+	require.ErrorContains(t, err, "injected cache failure")
+	require.Equal(t, []string{"second"}, repo.acked)
+	require.Equal(t, []string{"first"}, repo.deferred)
+}

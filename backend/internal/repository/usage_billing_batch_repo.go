@@ -7,6 +7,7 @@ import (
 	"math"
 	"sort"
 	"strings"
+	"time"
 
 	"github.com/lib/pq"
 	"github.com/shopspring/decimal"
@@ -38,8 +39,7 @@ type usageBillingRequestKey struct {
 //   - 逐条命令的扣费后余额、是否透支、Key 额度是否在该条耗尽、账号额度状态，
 //     由合并语句返回的累加后值按命令顺序推算。
 //
-// 行锁按 user_subscriptions → users → api_keys → accounts 的顺序获取，表内按主键升序，
-// 与 Apply 的加锁顺序一致。
+// 个人扣款先锁定钱包并排空可能触发自动授信的待扣款，再按主键顺序更新各类额度。
 //
 // 命令校验失败（混合用户、重复请求键、缺 request_id、非有限金额）时直接返回 error。
 // 返回 error 时没有任何命令生效；提交请求发出后连接中断时提交结果未知，与 Apply 相同。
@@ -67,6 +67,11 @@ func (r *usageBillingRepository) ApplyBatch(ctx context.Context, cmds []*service
 	}()
 
 	outcomes := make([]service.UsageBillingBatchOutcome, len(cmds))
+	for i, c := range cmds {
+		if invalidBillingPlatformCharge(c) {
+			outcomes[i].Err = service.ErrUsageBillingRequestConflict
+		}
+	}
 	applied, err := claimUsageBillingBatch(ctx, tx, cmds, outcomes)
 	if err != nil {
 		return nil, err
@@ -77,47 +82,155 @@ func (r *usageBillingRepository) ApplyBatch(ctx context.Context, cmds []*service
 		}
 	}
 
-	if hasTeamBilling(cmds) {
-		for i, cmd := range cmds {
-			if applied[i] {
-				if err := r.applyUsageBillingEffects(ctx, tx, cmd, outcomes[i].Result); err != nil {
-					return nil, err
-				}
-			}
-		}
-	} else {
-		if err := applyUsageBillingBatchSubscriptions(ctx, tx, cmds, applied); err != nil {
-			return nil, err
-		}
-		if err := applyUsageBillingBatchBalance(ctx, tx, userID, cmds, applied, outcomes); err != nil {
-			return nil, err
-		}
-		if err := applyUsageBillingBatchAPIKeys(ctx, tx, cmds, applied, outcomes); err != nil {
-			return nil, err
-		}
-		if err := applyUsageBillingBatchAccountQuotas(ctx, tx, cmds, applied, outcomes); err != nil {
-			return nil, err
-		}
-		if err := releaseAppliedPersonalLeases(ctx, tx, userID, cmds, applied); err != nil {
-			return nil, err
-		}
-	}
 	for i, cmd := range cmds {
-		if applied[i] && (cmd.AgentPricing != nil || cmd.TeamID != nil) {
+		if applied[i] {
 			if err := insertUsageBillingQuote(ctx, tx, cmd); err != nil {
 				return nil, err
 			}
 		}
 	}
-	if err := tx.Commit(); err != nil {
+	if err := r.prepareBatchWallet(ctx, tx, userID, cmds, applied, false); err != nil {
 		return nil, err
+	}
+	if err := applyUsageBillingBatchEffects(ctx, tx, userID, cmds, applied, outcomes, false); err != nil {
+		return nil, err
+	}
+	if commitErr := tx.Commit(); commitErr != nil {
+		// No usage row on this legacy path. Probe only freshly claimed
+		// fingerprints, sharing a bounded deadline across the batch.
+		check, cancel := context.WithTimeout(context.WithoutCancel(ctx), 500*time.Millisecond)
+		defer cancel()
+		for i, c := range cmds {
+			if !applied[i] {
+				continue
+			}
+			outcomes[i] = service.UsageBillingBatchOutcome{Err: service.BillingCommitFailure(commitErr, r.lookupBillingClaim(check, c))}
+		}
 	}
 	tx = nil
 	return outcomes, nil
 }
 
-// Personal-only batches aggregate the debit and bypass applyUsageBillingEffects.
-// Preserve that aggregation, but consume the same leases as the single writer.
+// Take the wallet and producer fence before usage triggers can lock rollup
+// state. Lock groups, subscriptions, and teams first to preserve G -> S -> T -> U -> grants -> K.
+func (r *usageBillingRepository) prepareBatchWallet(ctx context.Context, tx *sql.Tx, user int64, cmds []*service.UsageBillingCommand, applied []bool, hasMultiKeyFK bool) error {
+	hasPersonalDebit, hasKeyQuota := false, false
+	var subIDs, teamIDs []int64
+	for i, c := range cmds {
+		if !applied[i] {
+			continue
+		}
+		if c.TeamID == nil && c.SubscriptionID != nil && c.SubscriptionCost > 0 {
+			subIDs = append(subIDs, *c.SubscriptionID)
+		}
+		if c.TeamID != nil {
+			teamIDs = append(teamIDs, *c.TeamID)
+		} else if c.BalanceCost > 0 {
+			hasPersonalDebit = true
+		}
+		if c.APIKeyQuotaCost > 0 {
+			hasKeyQuota = true
+		}
+	}
+	if len(subIDs) > 0 {
+		if _, err := tx.ExecContext(ctx, "SELECT id FROM groups WHERE id IN (SELECT group_id FROM user_subscriptions WHERE id=ANY($1::bigint[])) ORDER BY id FOR KEY SHARE", pq.Array(subIDs)); err != nil {
+			return err
+		}
+		if _, err := tx.ExecContext(ctx, "SELECT id FROM user_subscriptions WHERE id=ANY($1::bigint[]) ORDER BY id FOR NO KEY UPDATE", pq.Array(subIDs)); err != nil {
+			return err
+		}
+	}
+	if len(teamIDs) > 0 {
+		if _, err := tx.ExecContext(ctx, "SELECT id FROM teams WHERE id=ANY($1::bigint[]) ORDER BY id FOR NO KEY UPDATE", pq.Array(teamIDs)); err != nil {
+			return err
+		}
+	}
+	if hasPersonalDebit {
+		if r.seedRollupBuckets {
+			return drainCreditWallet(ctx, tx, user)
+		}
+		_, err := tx.ExecContext(ctx, lockDebitUserSQL, user)
+		return err
+	}
+	if hasKeyQuota || hasMultiKeyFK {
+		_, err := tx.ExecContext(ctx, "SELECT id FROM users WHERE id=$1 FOR KEY SHARE", user)
+		return err
+	}
+	return nil
+}
+
+func applyUsageBillingBatchEffects(ctx context.Context, tx *sql.Tx, user int64, cmds []*service.UsageBillingCommand, applied []bool, outcomes []service.UsageBillingBatchOutcome, staged bool) error {
+	if err := applyUsageBillingBatchSubscriptions(ctx, tx, cmds, applied); err != nil {
+		return err
+	}
+	// Zero-cost team requests also update counters. Preserve command order
+	// within each team so each receipt sees its own closing balance.
+	var teams []int
+	for i, cmd := range cmds {
+		if applied[i] && cmd.TeamID != nil {
+			teams = append(teams, i)
+		}
+	}
+	sort.SliceStable(teams, func(i, j int) bool {
+		return *cmds[teams[i]].TeamID < *cmds[teams[j]].TeamID
+	})
+	for _, i := range teams {
+		if err := applyTeamBilling(ctx, tx, cmds[i], outcomes[i].Result); err != nil {
+			return err
+		}
+	}
+	last := -1
+	for i, c := range cmds {
+		if applied[i] && c.TeamID == nil && c.BalanceCost > 0 {
+			last = i
+		}
+	}
+	if last >= 0 {
+		// Fresh READ COMMITTED snapshot after prepareBatchWallet's user lock.
+		var configured, enabled bool
+		if err := tx.QueryRowContext(ctx, `SELECT EXISTS(SELECT 1 FROM auto_credit_config WHERE user_id=$1),
+          EXISTS(SELECT 1 FROM auto_credit_config WHERE user_id=$1 AND enabled)`, user).Scan(&configured, &enabled); err != nil {
+			return err
+		}
+		if enabled && !staged {
+			for i, c := range cmds {
+				if !applied[i] || c.TeamID != nil || c.BalanceCost <= 0 {
+					continue
+				}
+				if err := applyUsageBillingBalance(ctx, tx, c, outcomes[i].Result); err != nil {
+					return err
+				}
+				if err := advanceAutoCreditAfterDebit(ctx, tx, c, outcomes[i].Result); err != nil {
+					return err
+				}
+			}
+		} else {
+			if err := applyUsageBillingBatchBalance(ctx, tx, user, cmds, applied, outcomes); err != nil {
+				return err
+			}
+			// Staged batches evaluate once at closing balance. Disabled
+			// configurations also advance their debit epoch once.
+			if staged || configured {
+				if err := advanceAutoCreditAfterDebit(ctx, tx, cmds[last], outcomes[last].Result); err != nil {
+					return err
+				}
+			}
+		}
+	}
+	if err := applyBillingBatchQuotas(ctx, tx, user, cmds, applied, outcomes); err != nil {
+		return err
+	}
+	for _, i := range teams {
+		cmd := cmds[i]
+		if cmd.FundingLeaseID != "" {
+			if _, err := tx.ExecContext(ctx, "DELETE FROM team_request_leases WHERE id=$1 AND team_id=$2 AND user_id=$3 AND api_key_id=$4", cmd.FundingLeaseID, *cmd.TeamID, cmd.UserID, cmd.APIKeyID); err != nil {
+				return err
+			}
+		}
+	}
+	return releaseAppliedPersonalLeases(ctx, tx, user, cmds, applied)
+}
+
 // A replay or conflict must never release a different admission.
 func releaseAppliedPersonalLeases(ctx context.Context, tx *sql.Tx, userID int64, cmds []*service.UsageBillingCommand, applied []bool) error {
 	var ids []string
@@ -133,6 +246,59 @@ func releaseAppliedPersonalLeases(ctx context.Context, tx *sql.Tx, userID int64,
 	return err
 }
 
+func finiteBillingAmounts(cmd *service.UsageBillingCommand) bool {
+	for _, amount := range []float64{cmd.BalanceCost, cmd.SubscriptionCost, cmd.APIKeyQuotaCost, cmd.APIKeyRateLimitCost, cmd.AccountQuotaCost} {
+		if math.IsNaN(amount) || math.IsInf(amount, 0) {
+			return false
+		}
+	}
+	return cmd.QuotedActualCost == nil || (!math.IsNaN(*cmd.QuotedActualCost) && !math.IsInf(*cmd.QuotedActualCost, 0))
+}
+
+func boundedStagedBillingEvent(event *service.UsageBillingEvent) bool {
+	if event == nil || !boundedStagedBillingAmounts(&event.Command) {
+		return false
+	}
+	u := &event.Usage
+	// Match usage_logs DECIMAL(20,10) cost columns (< 1e10).
+	for _, amount := range []float64{u.InputCost, u.OutputCost, u.CacheCreationCost, u.CacheReadCost, u.TotalCost, u.ActualCost} {
+		if math.IsNaN(amount) || math.IsInf(amount, 0) || math.Abs(amount) >= 1e10 {
+			return false
+		}
+	}
+	return true
+}
+
+func boundedStagedBillingAmounts(cmd *service.UsageBillingCommand) bool {
+	if !finiteBillingAmounts(cmd) {
+		return false
+	}
+	// Match NUMERIC(20,8) upper bound (< 1e12) so a poisoned staged event
+	// cannot abort valid siblings with SQLSTATE 22003.
+	for _, amount := range []float64{cmd.BalanceCost, cmd.SubscriptionCost, cmd.APIKeyQuotaCost, cmd.APIKeyRateLimitCost, cmd.AccountQuotaCost} {
+		if math.Abs(amount) >= 1e12 {
+			return false
+		}
+	}
+	if cmd.QuotedActualCost != nil && math.Abs(*cmd.QuotedActualCost) >= 1e12 {
+		return false
+	}
+	if ap := cmd.AgentPricing; ap != nil {
+		for _, amount := range []float64{ap.BaseCost, ap.CustomerCost, ap.PurchaseAmount, ap.CommissionAmount} {
+			if math.IsNaN(amount) || math.IsInf(amount, 0) || math.Abs(amount) >= 1e12 {
+				return false
+			}
+		}
+		// Match DECIMAL(12,6) multiplier columns (< 1e6).
+		for _, mult := range []float64{ap.PurchaseMultiplier, ap.SellMultiplier, ap.CustomerRateMultiplier} {
+			if math.IsNaN(mult) || math.IsInf(mult, 0) || math.Abs(mult) >= 1e6 {
+				return false
+			}
+		}
+	}
+	return true
+}
+
 // validateUsageBillingBatch 规范化命令并校验：非空、request_id 非空、同一用户、(request_id, api_key_id) 互不相同。
 func validateUsageBillingBatch(cmds []*service.UsageBillingCommand) (int64, error) {
 	var userID int64
@@ -145,10 +311,8 @@ func validateUsageBillingBatch(cmds []*service.UsageBillingCommand) (int64, erro
 		if cmd.RequestID == "" {
 			return 0, service.ErrUsageBillingRequestIDRequired
 		}
-		for _, amount := range []float64{cmd.BalanceCost, cmd.SubscriptionCost, cmd.APIKeyQuotaCost, cmd.APIKeyRateLimitCost, cmd.AccountQuotaCost} {
-			if math.IsNaN(amount) || math.IsInf(amount, 0) {
-				return 0, errUsageBillingBatchNonFiniteAmount
-			}
+		if !finiteBillingAmounts(cmd) {
+			return 0, errUsageBillingBatchNonFiniteAmount
 		}
 		if i == 0 {
 			userID = cmd.UserID
@@ -167,9 +331,14 @@ func validateUsageBillingBatch(cmds []*service.UsageBillingCommand) (int64, erro
 // claimUsageBillingBatch 认领整批命令，返回每条命令是否需要结算；不需要结算的命令在 outcomes 中写入结果。
 func claimUsageBillingBatch(ctx context.Context, tx *sql.Tx, cmds []*service.UsageBillingCommand, outcomes []service.UsageBillingBatchOutcome) ([]bool, error) {
 	// 插入顺序按 (api_key_id, request_id) 排序，并发事务在唯一索引上的等待顺序一致。
-	order := make([]int, len(cmds))
-	for i := range order {
-		order[i] = i
+	order := make([]int, 0, len(cmds))
+	for i := range cmds {
+		if outcomes[i].Err == nil {
+			order = append(order, i)
+		}
+	}
+	if len(order) == 0 {
+		return make([]bool, len(cmds)), nil
 	}
 	sort.Slice(order, func(a, b int) bool {
 		ca, cb := cmds[order[a]], cmds[order[b]]
@@ -178,9 +347,9 @@ func claimUsageBillingBatch(ctx context.Context, tx *sql.Tx, cmds []*service.Usa
 		}
 		return ca.RequestID < cb.RequestID
 	})
-	requestIDs := make([]string, len(cmds))
-	apiKeyIDs := make([]int64, len(cmds))
-	fingerprints := make([]string, len(cmds))
+	requestIDs := make([]string, len(order))
+	apiKeyIDs := make([]int64, len(order))
+	fingerprints := make([]string, len(order))
 	for pos, i := range order {
 		requestIDs[pos] = cmds[i].RequestID
 		apiKeyIDs[pos] = cmds[i].APIKeyID
@@ -218,7 +387,8 @@ func claimUsageBillingBatch(ctx context.Context, tx *sql.Tx, cmds []*service.Usa
 
 	applied := make([]bool, len(cmds))
 	var conflicted, claimed []usageBillingRequestKey
-	for _, cmd := range cmds {
+	for _, i := range order {
+		cmd := cmds[i]
 		key := usageBillingRequestKey{requestID: cmd.RequestID, apiKeyID: cmd.APIKeyID}
 		if _, ok := claimedIDs[key]; ok {
 			claimed = append(claimed, key)
@@ -237,7 +407,8 @@ func claimUsageBillingBatch(ctx context.Context, tx *sql.Tx, cmds []*service.Usa
 		if err != nil {
 			return nil, err
 		}
-		for i, cmd := range cmds {
+		for _, i := range order {
+			cmd := cmds[i]
 			key := usageBillingRequestKey{requestID: cmd.RequestID, apiKeyID: cmd.APIKeyID}
 			if _, ok := claimedIDs[key]; ok {
 				continue
@@ -362,7 +533,7 @@ func groupUsageBillingAmounts(cmds []*service.UsageBillingCommand, applied []boo
 
 func applyUsageBillingBatchSubscriptions(ctx context.Context, tx *sql.Tx, cmds []*service.UsageBillingCommand, applied []bool) error {
 	groups, ids := groupUsageBillingAmounts(cmds, applied, func(cmd *service.UsageBillingCommand) (int64, float64, bool) {
-		if cmd.SubscriptionID == nil {
+		if cmd.TeamID != nil || cmd.SubscriptionID == nil {
 			return 0, 0, false
 		}
 		return *cmd.SubscriptionID, cmd.SubscriptionCost, true
@@ -377,7 +548,7 @@ func applyUsageBillingBatchSubscriptions(ctx context.Context, tx *sql.Tx, cmds [
 
 func applyUsageBillingBatchBalance(ctx context.Context, tx *sql.Tx, userID int64, cmds []*service.UsageBillingCommand, applied []bool, outcomes []service.UsageBillingBatchOutcome) error {
 	groups, _ := groupUsageBillingAmounts(cmds, applied, func(cmd *service.UsageBillingCommand) (int64, float64, bool) {
-		return userID, cmd.BalanceCost, true
+		return userID, cmd.BalanceCost, cmd.TeamID == nil
 	})
 	group := groups[userID]
 	if group == nil {
@@ -411,6 +582,48 @@ func applyUsageBillingBatchBalance(ctx context.Context, tx *sql.Tx, userID int64
 	return nil
 }
 
+const managedGrants = `SELECT b.grant_id FROM oauth_app_bindings b
+            JOIN api_keys old ON old.id=b.api_key_id
+            WHERE old.id=ANY($1::bigint[]) AND old.key LIKE 'app:%'`
+
+// usage_logs takes KEY SHARE on api_keys. Lock grants first to match
+// retirement, even when the actual quota write comes after usage.
+func lockBillingGrants(ctx context.Context, tx *sql.Tx, quotaIDs []int64) error {
+	if len(quotaIDs) == 0 {
+		return nil
+	}
+	_, err := tx.ExecContext(ctx, `SELECT g.id FROM oauth_app_grants g
+            WHERE g.id IN (`+managedGrants+`) ORDER BY g.id FOR UPDATE`, pq.Array(quotaIDs))
+	return err
+}
+
+func lockBatchGrants(ctx context.Context, tx *sql.Tx, cmds []*service.UsageBillingCommand, applied []bool) error {
+	var ids []int64
+	for i, c := range cmds {
+		if applied[i] && c.APIKeyQuotaCost > 0 {
+			ids = append(ids, c.APIKeyID)
+		}
+	}
+	return lockBillingGrants(ctx, tx, ids)
+}
+
+func lockBillingAPIKeys(ctx context.Context, tx *sql.Tx, quotaIDs, ids []int64) error {
+	// oauth_late_quota can update a replacement outside this batch.
+	// Include active keys so retirement cannot race the grant lock.
+	// Lock grants first, then resolve latest bindings in a fresh snapshot.
+	if err := lockBillingGrants(ctx, tx, quotaIDs); err != nil {
+		return err
+	}
+	if _, err := tx.ExecContext(ctx, `SELECT k.id FROM api_keys k WHERE k.id IN (
+            SELECT unnest($2::bigint[]) UNION
+            (SELECT DISTINCT ON (b.grant_id) b.api_key_id FROM oauth_app_bindings b
+            WHERE b.grant_id IN (`+managedGrants+`) ORDER BY b.grant_id, b.id DESC)
+        ) ORDER BY k.id FOR NO KEY UPDATE OF k`, pq.Array(quotaIDs), pq.Array(ids)); err != nil {
+		return err
+	}
+	return nil
+}
+
 func applyUsageBillingBatchAPIKeys(ctx context.Context, tx *sql.Tx, cmds []*service.UsageBillingCommand, applied []bool, outcomes []service.UsageBillingBatchOutcome) error {
 	quotaGroups, quotaIDs := groupUsageBillingAmounts(cmds, applied, func(cmd *service.UsageBillingCommand) (int64, float64, bool) {
 		return cmd.APIKeyID, cmd.APIKeyQuotaCost, true
@@ -420,6 +633,11 @@ func applyUsageBillingBatchAPIKeys(ctx context.Context, tx *sql.Tx, cmds []*serv
 	})
 
 	ids := mergeSortedIDs(quotaIDs, rateIDs)
+	if len(quotaIDs) > 0 {
+		if err := lockBillingAPIKeys(ctx, tx, quotaIDs, ids); err != nil {
+			return err
+		}
+	}
 	for _, id := range ids {
 		if group := quotaGroups[id]; group != nil {
 			if err := applyUsageBillingBatchAPIKeyQuota(ctx, tx, id, group, cmds, outcomes); err != nil {

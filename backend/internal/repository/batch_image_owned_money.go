@@ -8,6 +8,24 @@ import (
 	"github.com/Wei-Shaw/sub2api/internal/service"
 )
 
+// Positive holds need FOR UPDATE before reading pending debits. Take it up
+// front to avoid upgrading against a usage insert's foreign-key lock.
+// Finalization must stay compatible with that lock.
+func lockBatchImageUser(ctx context.Context, tx *sql.Tx, cmd *service.BatchImageBalanceHoldCommand, operation string) error {
+	query := "SELECT id FROM users WHERE id=$1 AND deleted_at IS NULL FOR NO KEY UPDATE"
+	if operation == "hold" && cmd.HoldAmount > 0 {
+		query = "SELECT id FROM users WHERE id=$1 AND deleted_at IS NULL FOR UPDATE"
+	}
+	var user int64
+	if err := tx.QueryRowContext(ctx, query, cmd.UserID).Scan(&user); err != nil {
+		return err
+	}
+	if operation == "hold" && cmd.HoldAmount > 0 {
+		return drainLockedCreditWallet(ctx, tx, cmd.UserID)
+	}
+	return nil
+}
+
 // Lock order is dedup -> user -> owned hold. All changes commit with the claim.
 // A completed hold cannot spend another job's share of pooled frozen_balance.
 func applyOwnedBatchImageMoney(ctx context.Context, tx *sql.Tx, cmd *service.BatchImageBalanceHoldCommand, operation string,
@@ -18,8 +36,7 @@ func applyOwnedBatchImageMoney(ctx context.Context, tx *sql.Tx, cmd *service.Bat
 	if cmd.RequestID != wantID || cmd.BatchID == "" {
 		return nil, service.ErrUsageBillingRequestConflict
 	}
-	var user int64
-	if err := tx.QueryRowContext(ctx, "SELECT id FROM users WHERE id=$1 AND deleted_at IS NULL FOR NO KEY UPDATE", cmd.UserID).Scan(&user); err != nil {
+	if err := lockBatchImageUser(ctx, tx, cmd, operation); err != nil {
 		return nil, err
 	}
 	var owner int64

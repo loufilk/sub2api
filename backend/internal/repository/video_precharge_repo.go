@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"errors"
 	"math"
+	"time"
 
 	"github.com/Wei-Shaw/sub2api/internal/service"
 )
@@ -54,6 +55,11 @@ func (r *videoTaskRepository) ReserveVideo(ctx context.Context, v *service.Video
 			return err
 		}
 	}
+	if team := v.Event.Command.TeamID; team != nil {
+		if _, err = tx.ExecContext(ctx, "SELECT 1 FROM teams WHERE id=$1 FOR KEY SHARE", *team); err != nil {
+			return err
+		}
+	}
 	if err = insertVideoTask(ctx, tx, t); err != nil {
 		return err
 	}
@@ -89,14 +95,19 @@ func (r *videoTaskRepository) ReserveVideo(ctx context.Context, v *service.Video
 // this would cross a cap, rolling back the short transaction undoes the hold.
 func reserveVideoPlatformQuota(ctx context.Context, tx *sql.Tx, v *service.VideoPrecharge) error {
 	c := &v.Event.Command
+	v.PlatformQuotaApplied = false
 	if c.PlatformQuotaCost <= 0 {
 		return nil
 	}
-	if err := incrementUsageBillingPlatformQuota(ctx, tx, c); err != nil {
+	matched, err := applyBillingPlatformQuota(ctx, tx, c, make(map[string]int64))
+	if err != nil {
 		return err
 	}
+	if !matched {
+		return nil
+	}
 	var daily, weekly, monthly bool
-	err := tx.QueryRowContext(ctx, `UPDATE video_precharges v SET platform_quota_id=q.id,
+	err = tx.QueryRowContext(ctx, `UPDATE video_precharges v SET platform_quota_id=q.id,
  platform_windows=ARRAY[CASE WHEN q.daily_window_start<=$3 THEN q.daily_window_start END,
  CASE WHEN q.weekly_window_start<=$3 THEN q.weekly_window_start END, CASE WHEN q.monthly_window_start<=$3 THEN q.monthly_window_start END]
  FROM usage_platform_quota_effective q WHERE v.task_uuid=$1 AND q.user_id=v.user_id AND q.platform=$2 AND q.deleted_at IS NULL
@@ -114,14 +125,22 @@ func reserveVideoPlatformQuota(ctx context.Context, tx *sql.Tx, v *service.Video
 	case monthly:
 		return service.ErrUserPlatformMonthlyQuotaExhausted
 	default:
+		v.PlatformQuotaApplied = true
 		return nil
 	}
 }
 
 func checkVideoKey(ctx context.Context, tx *sql.Tx, v *service.VideoPrecharge) error {
 	c := &v.Event.Command
+	if c.APIKeyQuotaCost > 0 {
+		// Admission must acquire the grant before the eligibility check locks the key.
+		ids := []int64{c.APIKeyID}
+		if err := lockBillingAPIKeys(ctx, tx, ids, ids); err != nil {
+			return err
+		}
+	}
 	var keyID int64
-	err := tx.QueryRowContext(ctx, `SELECT id FROM api_keys WHERE id=$1 AND user_id=$2 AND team_id IS NOT DISTINCT FROM $3::bigint AND deleted_at IS NULL AND status='active' AND (expires_at IS NULL OR expires_at>now()) FOR UPDATE`, c.APIKeyID, c.UserID, c.TeamID).Scan(&keyID)
+	err := tx.QueryRowContext(ctx, `SELECT id FROM api_keys WHERE id=$1 AND user_id=$2 AND team_id IS NOT DISTINCT FROM $3::bigint AND deleted_at IS NULL AND status='active' AND (expires_at IS NULL OR expires_at>now()) FOR NO KEY UPDATE`, c.APIKeyID, c.UserID, c.TeamID).Scan(&keyID)
 	if err != nil {
 		return err
 	}
@@ -139,7 +158,7 @@ func checkVideoKey(ctx context.Context, tx *sql.Tx, v *service.VideoPrecharge) e
 		return service.ErrAPIKeyQuotaExhausted
 	}
 	if c.APIKeyQuotaCost > 0 {
-		if _, err = incrementUsageBillingAPIKeyQuota(ctx, tx, keyID, c.APIKeyQuotaCost); err != nil {
+		if _, err = incrementLockedAPIKeyQuota(ctx, tx, keyID, c.APIKeyQuotaCost); err != nil {
 			return err
 		}
 	}
@@ -194,6 +213,11 @@ func videoMoney(ctx context.Context, tx *sql.Tx, v *service.VideoPrecharge, op s
 func reserveVideoFunds(ctx context.Context, tx *sql.Tx, v *service.VideoPrecharge) error {
 	c := &v.Event.Command
 	if c.SubscriptionID == nil {
+		if c.TeamID == nil && v.Amount > 0 {
+			if err := drainCreditWallet(ctx, tx, c.UserID); err != nil {
+				return err
+			}
+		}
 		return videoMoney(ctx, tx, v, "hold")
 	}
 	var ok bool
@@ -226,7 +250,7 @@ func (r *videoTaskRepository) AcceptVideo(ctx context.Context, id, upstream stri
 	return subsiteAffected(res, err)
 }
 
-const videoChargeColumns = `SELECT t.id,t.task_id,t.user_id,t.api_key_id,t.account_id,t.group_id,t.platform,t.protocol,t.created_at,v.amount,v.state,coalesce(v.upstream_id,''),v.event,v.cache_dirty FROM video_tasks t JOIN `
+const videoChargeColumns = `SELECT t.id,t.task_id,t.user_id,t.api_key_id,t.account_id,t.group_id,t.platform,t.protocol,t.created_at,v.amount,v.state,coalesce(v.upstream_id,''),v.event,v.cache_dirty,v.platform_quota_id IS NOT NULL FROM video_tasks t JOIN `
 const videoChargeJoin = ` v ON t.id=v.task_uuid AND t.user_id=v.user_id AND t.api_key_id=v.api_key_id `
 const videoChargeSelect = videoChargeColumns + "video_precharges" + videoChargeJoin
 const videoChargeQueryLeased = videoChargeColumns + "leased" + videoChargeJoin
@@ -235,7 +259,7 @@ func scanVideoCharge(row *sql.Row) (*service.VideoPrecharge, error) {
 	v := &service.VideoPrecharge{}
 	t := &v.Task
 	var raw []byte
-	err := row.Scan(&t.ID, &t.TaskID, &t.UserID, &t.APIKeyID, &t.AccountID, &t.GroupID, &t.Platform, &t.Protocol, &t.CreatedAt, &v.Amount, &v.State, &v.UpstreamID, &raw, &v.CacheDirty)
+	err := row.Scan(&t.ID, &t.TaskID, &t.UserID, &t.APIKeyID, &t.AccountID, &t.GroupID, &t.Platform, &t.Protocol, &t.CreatedAt, &v.Amount, &v.State, &v.UpstreamID, &raw, &v.CacheDirty, &v.PlatformQuotaApplied)
 	if errors.Is(err, sql.ErrNoRows) {
 		return nil, nil
 	}
@@ -301,7 +325,8 @@ func (r *videoTaskRepository) AckVideoCache(ctx context.Context, id, state strin
 }
 
 func (r *videoTaskRepository) FinalizeVideo(ctx context.Context, id string) error {
-	tx, err := r.db.BeginTx(ctx, nil)
+	tx, err := beginRollupTx(ctx, r.db, `SELECT (event #>> '{usage,CreatedAt}')::timestamptz
+        FROM video_precharges WHERE task_uuid=$1 AND state='capture'`, id)
 	if err != nil {
 		return err
 	}
@@ -334,7 +359,16 @@ func (r *videoTaskRepository) FinalizeVideo(ctx context.Context, id string) erro
 	if _, err = tx.ExecContext(ctx, `UPDATE video_tasks SET status=$2,completed_at=coalesce(completed_at,now()),refreshed_at=now(),refresh_error='' WHERE id=$1`, id, status); err != nil {
 		return err
 	}
-	return tx.Commit()
+	if commitErr := tx.Commit(); commitErr != nil {
+		check, cancel := context.WithTimeout(context.WithoutCancel(ctx), 500*time.Millisecond)
+		defer cancel()
+		var matched bool
+		probeErr := r.db.QueryRowContext(check, "SELECT state=$2 FROM video_precharges WHERE task_uuid=$1", id, state).Scan(&matched)
+		if probeErr != nil || !matched {
+			return service.BillingCommitFailure(errors.Join(commitErr, probeErr), false)
+		}
+	}
+	return nil
 }
 
 func refundVideo(ctx context.Context, tx *sql.Tx, v *service.VideoPrecharge) error {
@@ -391,25 +425,11 @@ func captureVideo(ctx context.Context, tx *sql.Tx, v *service.VideoPrecharge) er
 		return service.ErrUsageBillingRequestConflict
 	}
 	if c.SubscriptionID == nil {
-		if err = videoMoney(ctx, tx, v, "capture"); err != nil {
-			return err
-		}
-	}
-	// Money, team rollups and subscription windows are already accounted for.
-	// Only execute the remaining account effects.
-	effects := *c
-	effects.BalanceCost = 0
-	effects.TeamID = nil
-	effects.SubscriptionCost = 0
-	effects.APIKeyQuotaCost = 0
-	effects.APIKeyRateLimitCost = 0
-	effects.PlatformQuotaCost = 0
-	result := &service.UsageBillingApplyResult{}
-	if err = repo.applyUsageBillingEffects(ctx, tx, &effects, result); err != nil {
-		return err
-	}
-	if c.TeamID == nil && c.BalanceCost > 0 {
-		if err = advanceAutoCreditAfterDebit(ctx, tx, c, result); err != nil {
+		if c.TeamID != nil {
+			if _, err = tx.ExecContext(ctx, "SELECT id FROM teams WHERE id=$1 FOR NO KEY UPDATE", *c.TeamID); err != nil {
+				return err
+			}
+		} else if err = drainCreditWallet(ctx, tx, c.UserID); err != nil {
 			return err
 		}
 	}
@@ -423,6 +443,29 @@ func captureVideo(ctx context.Context, tx *sql.Tx, v *service.VideoPrecharge) er
 	}
 	if !inserted {
 		return service.ErrUsageBillingRequestConflict
+	}
+	if c.SubscriptionID == nil {
+		if err = videoMoney(ctx, tx, v, "capture"); err != nil {
+			return err
+		}
+	}
+	result := &service.UsageBillingApplyResult{}
+	if c.TeamID == nil && c.BalanceCost > 0 {
+		if err = advanceAutoCreditAfterDebit(ctx, tx, c, result); err != nil {
+			return err
+		}
+	}
+	// Money, team rollups and subscription windows are already accounted for.
+	// Only execute the remaining account effects.
+	effects := *c
+	effects.BalanceCost = 0
+	effects.TeamID = nil
+	effects.SubscriptionCost = 0
+	effects.APIKeyQuotaCost = 0
+	effects.APIKeyRateLimitCost = 0
+	effects.PlatformQuotaCost = 0
+	if err = repo.applyUsageBillingEffects(ctx, tx, &effects, result); err != nil {
+		return err
 	}
 	return nil
 }

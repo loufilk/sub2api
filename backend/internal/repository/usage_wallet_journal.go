@@ -44,7 +44,7 @@ func (r *usageBillingRepository) OpenWalletJournal(cfg *config.Config) (service.
 		db.SetConnMaxLifetime(life.ConnMaxLifetime)
 		db.SetConnMaxIdleTime(life.ConnMaxIdleTime)
 		j.db, j.ownsPool = db, true
-		j.settlement = &usageBillingRepository{db: db, mergeOwner: r}
+		j.settlement = &usageBillingRepository{db: db, mergeOwner: r, seedRollupBuckets: true}
 	}
 	maxOpen := j.db.Stats().MaxOpenConnections
 	slog.Info("wallet settlement limits", "pool", maxOpen, "sql_parallelism", billingSQLLimit(maxOpen),
@@ -76,6 +76,10 @@ func (j *postgresWalletJournal) ApplyUsage(ctx context.Context, c *service.Usage
 	call := &walletSettlementCall{ctx: ctx, cmd: c, usage: u}
 	j.batches.submit(j.settlement, call)
 	return call.receipt, call.err
+}
+
+func (j *postgresWalletJournal) HasPlatformQuotaHistory(ctx context.Context, user int64, platform string) (bool, error) {
+	return j.settlement.HasPlatformQuotaHistory(ctx, user, platform)
 }
 
 // ApplyWalletReplays runs already journaled commands, never the intake path.
