@@ -54,7 +54,7 @@ Official references: [sessions](https://developers.openai.com/siwc/token-sharing
 
 ## Blocking-review correction
 
-Two Hermes source reviews of fixed `28a66fc47` completed with blocking findings. The former 35-green checkpoint does not prove their closure. The subsequent remediation and validation history are recorded in merged [PR #595](https://github.com/ranxi2001/sub2api/pull/595) and PROGRESS.md; those historical results do not establish checks for a later source revision.
+Two Hermes source reviews of fixed `28a66fc47` completed with blocking findings. The former 35-green checkpoint does not prove their closure. The subsequent remediation and validation history are recorded in merged [PR #595](https://github.com/ranxi2001/sub2api/pull/595); those historical results do not establish checks for a later source revision.
 
 Managed BPS advertises only native Responses; Chat Completions/Messages are rejected until a real bridge is implemented. Managed Codex never imports parent ticket/cache/harvest/Cookie/session state, even if a legacy ticket has no identity. Models subject to the existing ticket gate fail closed for these registrations; no new session acquisition or approval is implied. Client and credential revision changes invalidate any previous connection identity.
 
