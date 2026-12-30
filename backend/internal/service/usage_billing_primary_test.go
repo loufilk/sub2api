@@ -117,6 +117,15 @@ func TestPostgresWalletDurableOwnerAndFallback(t *testing.T) {
 				c.SubscriptionID = &c.UserID
 			}
 			rec, err := r.ApplyUsage(t.Context(), &c, &u)
+			if scenario == "ok" || scenario == "db-stage-down" {
+				require.NotNil(t, rec.cacheAck)
+				if scenario == "ok" {
+					require.EqualValues(t, outboxCacheOnly, state.Load())
+				} else {
+					require.EqualValues(t, 1, local.stats().Pending)
+				}
+				rec.cacheAck(nil)
+			}
 			if scenario != "db-stage-down" {
 				require.Zero(t, local.stats().WriteOperations)
 			}

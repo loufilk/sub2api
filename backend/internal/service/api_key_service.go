@@ -1490,7 +1490,9 @@ func (s *APIKeyService) UpdateQuotaUsed(ctx context.Context, apiKeyID int64, cos
 			return fmt.Errorf("increment quota used: %w", err)
 		}
 		if state != nil && state.Status == StatusAPIKeyQuotaExhausted && strings.TrimSpace(state.Key) != "" {
-			s.InvalidateAuthCacheByKey(ctx, state.Key)
+			if err := s.InvalidateAuthCacheByKeyChecked(ctx, state.Key); err != nil {
+				InflightReservationFromContext(ctx).HoldUntilExpiry()
+			}
 		}
 		return nil
 	}
@@ -1516,7 +1518,9 @@ func (s *APIKeyService) UpdateQuotaUsed(ctx context.Context, apiKeyID int64, cos
 			return nil // Don't fail the request
 		}
 		// Invalidate cache so next request sees the new status
-		s.InvalidateAuthCacheByKey(ctx, apiKey.Key)
+		if err := s.InvalidateAuthCacheByKeyChecked(ctx, apiKey.Key); err != nil {
+			InflightReservationFromContext(ctx).HoldUntilExpiry()
+		}
 	}
 
 	return nil

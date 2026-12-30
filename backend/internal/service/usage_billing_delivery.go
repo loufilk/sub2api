@@ -11,6 +11,10 @@ import (
 
 var ErrUsageBillingOutcomeUnknown = errors.New("usage billing outcome is unknown; durable state must be checked")
 var ErrUsageBillingJournalRetired = errors.New("legacy billing journal retired")
+
+// ErrUsageBillingQuarantine marks a complete, executable page accompanied
+// by a separate failure to isolate exhausted events. Other scan errors are fatal.
+var ErrUsageBillingQuarantine = errors.New("exhausted billing event quarantine failed")
 var ErrUsageBillingEventVersion = errors.New("unsupported usage billing event version")
 
 type UsageBillingEventKey struct {
@@ -27,12 +31,22 @@ type UsageBillingEvent struct {
 }
 
 type UsageBillingRecovery struct {
+	cacheAck   func(error) // only the foreground owner can finish this lease
 	Event      UsageBillingEvent
 	Result     UsageBillingApplyResult
 	NeedsCache bool
 	// Settled proves that this journal event committed its own canonical usage
 	// and effects. Applied describes whether this call performed those effects.
 	Settled bool
+}
+
+// AcknowledgeCache reports the outcome of foreground cache work for a
+// journaled settlement. Without this acknowledgement the worker invalidates
+// the affected caches when the lease expires.
+func (r *UsageBillingRecovery) AcknowledgeCache(err error) {
+	if r != nil && r.cacheAck != nil {
+		r.cacheAck(err)
+	}
 }
 
 // Stage is a separate durable boundary before monetary execution. A crash after
@@ -76,6 +90,8 @@ func invalidateDurableUsageBilling(ctx context.Context, recovered *UsageBillingR
 	if recovered == nil || !recovered.NeedsCache {
 		return nil
 	}
+	ctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 2*time.Second)
+	defer cancel()
 	e := &recovered.Event
 	var err error
 	if cache != nil {
@@ -88,8 +104,14 @@ func invalidateDurableUsageBilling(ctx context.Context, recovered *UsageBillingR
 		if e.Command.APIKeyRateLimitCost > 0 {
 			err = errors.Join(err, cache.InvalidateAPIKeyRateLimit(ctx, e.Command.APIKeyID))
 		}
+		// A fresh unlimited SQL decision leaves the no-limit sentinel valid.
+		// Replays without a definitive result still invalidate conservatively.
 		if e.Command.PlatformQuotaCost > 0 {
-			err = errors.Join(err, cache.InvalidateDurablePlatformQuota(ctx, e.Command.UserID, e.Command.PlatformQuotaPlatform))
+			if recovered.Result.PlatformQuotaApplied {
+				err = errors.Join(err, cache.InvalidateDurablePlatformQuota(ctx, e.Command.UserID, e.Command.PlatformQuotaPlatform))
+			} else if !recovered.Result.PlatformQuotaEvaluated {
+				err = errors.Join(err, cache.InvalidateDurablePlatformQuotaReplay(ctx, e.Command.UserID, e.Command.PlatformQuotaPlatform))
+			}
 		}
 	}
 	if recovered.Result.APIKeyQuotaExhausted {
@@ -103,6 +125,25 @@ func invalidateDurableUsageBilling(ctx context.Context, recovered *UsageBillingR
 		}
 	}
 	return err
+}
+
+// A confirmed commit may already have updated Redis. Repeat only invalidations.
+func invalidateConfirmedBilling(ctx context.Context, repo any, cmd *UsageBillingCommand, usage *UsageLog, p *postUsageBillingParams, deps *billingDeps) {
+	invCtx, cancel := detachedBillingContext(ctx)
+	defer cancel()
+	auth, _ := p.APIKeyService.(APIKeyAuthCacheInvalidator)
+	result := UsageBillingApplyResult{APIKeyQuotaExhausted: cmd.APIKeyQuotaCost > 0}
+	var historyErr error
+	if checker, ok := repo.(PlatformQuotaHitChecker); ok && cmd.PlatformQuotaCost > 0 {
+		result.PlatformQuotaApplied, historyErr = checker.HasPlatformQuotaHistory(invCtx, cmd.UserID, cmd.PlatformQuotaPlatform)
+	}
+	confirmed := &UsageBillingRecovery{Event: UsageBillingEvent{Command: *cmd}, Result: result, NeedsCache: true}
+	if usage != nil {
+		confirmed.Event.Usage = *usage
+	}
+	if err := errors.Join(historyErr, invalidateDurableUsageBilling(invCtx, confirmed, deps.billingCacheService, auth)); err != nil {
+		InflightReservationFromContext(ctx).HoldUntilExpiry()
+	}
 }
 
 func applyDurableUsageBilling(ctx context.Context, repo DurableUsageBillingRepository, cmd *UsageBillingCommand, usage *UsageLog, p *postUsageBillingParams, deps *billingDeps) (bool, error) {
@@ -126,6 +167,9 @@ func applyDurableUsageBilling(ctx context.Context, repo DurableUsageBillingRepos
 		}
 	}
 	if err != nil {
+		if upstream && BillingReceiptConfirmed(err) {
+			invalidateConfirmedBilling(ctx, repo, cmd, usage, p, deps)
+		}
 		return false, err
 	}
 	if target, ok := ctx.Value(probePenaltyResultKey{}).(*ForwardResult); ok && target != nil {
@@ -143,16 +187,36 @@ func applyDurableUsageBilling(ctx context.Context, repo DurableUsageBillingRepos
 		target.Usage.CacheCreationInputTokens = canonical.CacheCreationTokens
 	}
 	if upstream {
+		var cacheErr error
 		if recovered != nil && recovered.Result.Applied {
 			finalizeCtx, cancel := detachedBillingContext(ctx)
 			defer cancel()
-			if recovered.Result.APIKeyQuotaExhausted && p.APIKey != nil {
-				if auth, ok := p.APIKeyService.(apiKeyAuthCacheInvalidator); ok {
-					auth.InvalidateAuthCacheByKey(finalizeCtx, p.APIKey.Key)
-				}
+			if recovered.Result.APIKeyQuotaExhausted {
+				cacheErr = invalidateExhaustedBillingKey(finalizeCtx, p)
 			}
-			finalizePostUsageBilling(finalizeCtx, p, deps, &recovered.Result)
+			params := *p
+			params.waitForCache = recovered.cacheAck != nil
+			cacheErr = errors.Join(cacheErr, finalizePostUsageBilling(finalizeCtx, &params, deps, &recovered.Result))
+		} else if recovered != nil && (recovered.Settled || !recovered.Result.PlatformQuotaEvaluated) {
+			// A duplicate can follow a commit whose cache work never ran.
+			// Only invalidate, using the request even for an archived claim.
+			duplicate := *recovered
+			duplicate.Event = UsageBillingEvent{Command: *cmd, Usage: *usage}
+			duplicate.NeedsCache = true
+			if cmd.APIKeyQuotaCost > 0 {
+				duplicate.Result.APIKeyQuotaExhausted = true
+			}
+			var historyErr error
+			if checker, ok := repo.(PlatformQuotaHitChecker); ok && cmd.PlatformQuotaCost > 0 && !duplicate.Result.PlatformQuotaEvaluated && !duplicate.Result.PlatformQuotaApplied {
+				duplicate.Result.PlatformQuotaApplied, historyErr = checker.HasPlatformQuotaHistory(ctx, cmd.UserID, cmd.PlatformQuotaPlatform)
+			}
+			auth, _ := p.APIKeyService.(APIKeyAuthCacheInvalidator)
+			cacheErr = errors.Join(historyErr, invalidateDurableUsageBilling(ctx, &duplicate, deps.billingCacheService, auth))
 		}
+		if cacheErr != nil {
+			InflightReservationFromContext(ctx).HoldUntilExpiry()
+		}
+		recovered.AcknowledgeCache(cacheErr)
 	} else {
 		auth, _ := p.APIKeyService.(APIKeyAuthCacheInvalidator)
 		if err := invalidateDurableUsageBilling(ctx, recovered, deps.billingCacheService, auth); err != nil {
@@ -162,7 +226,7 @@ func applyDurableUsageBilling(ctx context.Context, repo DurableUsageBillingRepos
 			return false, AtBillingStage(BillingStageCache, err)
 		}
 		if recovered != nil && recovered.NeedsCache {
-			if err := repo.AcknowledgeUsageBillingCache(ctx, key); err != nil {
+			if err := acknowledgeBillingCache(ctx, repo, key); err != nil {
 				return false, AtBillingStage(BillingStageCache, err)
 			}
 		}
@@ -233,7 +297,7 @@ func ProvideUsageRecordWorkerPool(cfg *config.Config, billing UsageBillingReposi
 
 func recoverUsageBillingBatch(ctx context.Context, repo DurableUsageBillingRepository, cache *BillingCacheService, auth APIKeyAuthCacheInvalidator) error {
 	keys, err := repo.PendingUsageBilling(ctx, 64)
-	if err != nil {
+	if err != nil && !errors.Is(err, ErrUsageBillingQuarantine) {
 		return err
 	}
 	apply := repo.ApplyStagedUsageBilling
@@ -242,7 +306,7 @@ func recoverUsageBillingBatch(ctx context.Context, repo DurableUsageBillingRepos
 	}); ok {
 		apply = worker.RecoverStagedUsageBilling
 	}
-	var failures error
+	failures := err
 	for _, key := range keys {
 		if ctx.Err() != nil {
 			return errors.Join(failures, ctx.Err())
@@ -252,7 +316,7 @@ func recoverUsageBillingBatch(ctx context.Context, repo DurableUsageBillingRepos
 			err = invalidateDurableUsageBilling(ctx, r, cache, auth)
 		}
 		if err == nil && r != nil && r.NeedsCache {
-			err = repo.AcknowledgeUsageBillingCache(ctx, key)
+			err = acknowledgeBillingCache(ctx, repo, key)
 		}
 		if err != nil && r != nil && r.NeedsCache {
 			deferUsageBillingCache(repo, ctx, key)
@@ -260,6 +324,12 @@ func recoverUsageBillingBatch(ctx context.Context, repo DurableUsageBillingRepos
 		failures = errors.Join(failures, err)
 	}
 	return failures
+}
+
+func acknowledgeBillingCache(parent context.Context, repo DurableUsageBillingRepository, key UsageBillingEventKey) error {
+	ctx, cancel := context.WithTimeout(context.WithoutCancel(parent), 2*time.Second)
+	defer cancel()
+	return repo.AcknowledgeUsageBillingCache(ctx, key)
 }
 
 func deferUsageBillingCache(repo DurableUsageBillingRepository, parent context.Context, key UsageBillingEventKey) {

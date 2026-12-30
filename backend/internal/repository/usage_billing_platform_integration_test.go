@@ -42,6 +42,10 @@ func TestUsageBillingPlatformDBFailureRecoveryAndLegacySnapshotIsolation(t *test
 	require.NoError(t, db.QueryRowContext(ctx, "SELECT balance::text FROM users WHERE id=$1", cmd.UserID).Scan(&balance))
 	require.Equal(t, "100.00000000", balance, "quota failure rolls back the debit, not an untracked post-commit goroutine")
 	cleanup()
+	_, err = repo.ApplyStagedUsageBilling(ctx, key)
+	require.ErrorIs(t, err, errStagedDeferred)
+	_, err = db.ExecContext(ctx, "UPDATE usage_billing_events SET next_attempt_at=now()")
+	require.NoError(t, err)
 	for attempt := 0; attempt < 2; attempt++ {
 		_, err = repo.ApplyStagedUsageBilling(ctx, key)
 		require.NoError(t, err)

@@ -20,6 +20,8 @@ func expectDeletedKeySettlementPrefix(mock sqlmock.Sqlmock) {
 		WillReturnRows(sqlmock.NewRows([]string{"id"}).AddRow(1))
 	mock.ExpectQuery("SELECT request_fingerprint.*FROM usage_billing_dedup_archive").
 		WillReturnRows(sqlmock.NewRows([]string{"request_fingerprint"}))
+	mock.ExpectExec("SELECT id FROM users.*FOR NO KEY UPDATE").WithArgs(int64(42)).WillReturnResult(sqlmock.NewResult(0, 1))
+	mock.ExpectQuery("SELECT EXISTS.*auto_credit_config").WithArgs(int64(42)).WillReturnRows(sqlmock.NewRows([]string{"enabled"}).AddRow(false))
 	mock.ExpectQuery(conditionalBalanceDeductSQL).
 		WithArgs(1.25, int64(42)).
 		WillReturnRows(sqlmock.NewRows([]string{"balance"}).AddRow(98.75))
@@ -38,8 +40,10 @@ func TestUsageBillingRepositoryApply_KeyUpdateFailureStillRollsBack(t *testing.T
 				RequestID: "failed-key-settlement", APIKeyID: 7, UserID: 42, BalanceCost: 1.25,
 			}
 			expectDeletedKeySettlementPrefix(mock)
+			expectNoAutoCreditConfig(mock)
 			if field == "quota" {
 				cmd.APIKeyQuotaCost = 1.25
+				expectBillingKeyLocks(mock)
 				mock.ExpectQuery("UPDATE api_keys").
 					WithArgs(1.25, int64(7), service.StatusAPIKeyActive, service.StatusAPIKeyQuotaExhausted).
 					WillReturnError(dbFailure)
@@ -68,8 +72,10 @@ func TestUsageBillingRepositoryApply_MissingKeySkipsKeyCounters(t *testing.T) {
 				RequestID: "deleted-key-settlement", APIKeyID: 7, UserID: 42, BalanceCost: 1.25,
 			}
 			expectDeletedKeySettlementPrefix(mock)
+			expectNoAutoCreditConfig(mock)
 			if field == "quota" {
 				cmd.APIKeyQuotaCost = 1.25
+				expectBillingKeyLocks(mock)
 				mock.ExpectQuery("UPDATE api_keys").
 					WithArgs(1.25, int64(7), service.StatusAPIKeyActive, service.StatusAPIKeyQuotaExhausted).
 					WillReturnError(sql.ErrNoRows)
@@ -78,7 +84,6 @@ func TestUsageBillingRepositoryApply_MissingKeySkipsKeyCounters(t *testing.T) {
 				mock.ExpectExec("UPDATE api_keys").WithArgs(1.25, int64(7)).
 					WillReturnResult(sqlmock.NewResult(0, 0))
 			}
-			expectNoAutoCreditConfig(mock)
 			mock.ExpectCommit()
 			result, err := NewUsageBillingRepository(nil, db).Apply(context.Background(), cmd)
 			require.NoError(t, err)

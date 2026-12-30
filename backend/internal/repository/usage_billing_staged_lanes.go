@@ -140,12 +140,20 @@ func (l *stagedBillingLanes) execute(owner string, repo stagedBillingExecutor, b
 	if err == nil && len(out) != len(active) {
 		err = errStagedBillingBatchOutcomeMismatch
 	}
+	err = service.MarkRecoverableBatchFailure(err)
 	// Do not fall back to N independent transactions on SQL failure. Pending
 	// events remain recoverable; the recovery worker can isolate a poison event.
 	for i, req := range active {
 		result := stagedBillingOutcome{err: err}
 		if err == nil {
 			result.recovery = out[i]
+			switch out[i] {
+			case deferredStagedResult:
+				result.recovery = nil
+				result.err = service.MarkRecoverableBatchFailure(errStagedDeferred)
+			case nil:
+				result.err = service.ErrUsageBillingRequestConflict
+			}
 		}
 		deliver(req, result)
 	}

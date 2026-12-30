@@ -419,10 +419,13 @@ func TestUsageCleanupRepositoryDeleteUsageLogsBatch(t *testing.T) {
 		Model:     &model,
 	}
 
+	mock.ExpectQuery("SELECT id,created_at FROM usage_logs WHERE .*ORDER BY created_at ASC,id ASC LIMIT").WithArgs(start, end, userID, "gpt-4", 2).WillReturnRows(sqlmock.NewRows([]string{"id", "created_at"}).AddRow(1, start).AddRow(2, end))
+	expectCleanupBuckets(mock)
 	mock.ExpectQuery("DELETE FROM usage_logs").
-		WithArgs(start, end, userID, "gpt-4", 2).
+		WithArgs(start, end, userID, "gpt-4", "{1,2}", sqlmock.AnyArg()).
 		WillReturnRows(sqlmock.NewRows([]string{"created_at"}).AddRow(start.Add(time.Hour)).AddRow(start.Add(2 * time.Hour)))
 
+	mock.ExpectCommit()
 	deleted, err := repo.DeleteUsageLogsBatch(context.Background(), filters, 2)
 	require.NoError(t, err)
 	require.Equal(t, int64(2), deleted)
@@ -441,12 +444,15 @@ func TestUsageCleanupRepositoryDeleteUsageLogsBatchDoesNotLockGroupRollupState(t
 	end := start.Add(24 * time.Hour)
 	filters := service.UsageCleanupFilters{StartTime: start, EndTime: end}
 
+	mock.ExpectQuery("SELECT id,created_at FROM usage_logs WHERE .*ORDER BY created_at ASC,id ASC LIMIT").WithArgs(start, end, 2).WillReturnRows(sqlmock.NewRows([]string{"id", "created_at"}).AddRow(1, start).AddRow(2, end))
+	expectCleanupBuckets(mock)
 	mock.ExpectQuery(`(?s)WITH target AS.*DELETE FROM usage_logs.*RETURNING created_at`).
-		WithArgs(start, end, 2).
+		WithArgs(start, end, "{1,2}", sqlmock.AnyArg()).
 		WillReturnRows(sqlmock.NewRows([]string{"created_at"}).
 			AddRow(start.Add(3 * time.Hour)).
 			AddRow(start.Add(4 * time.Hour)))
 
+	mock.ExpectCommit()
 	deleted, err := repo.DeleteUsageLogsBatch(context.Background(), filters, 2)
 	require.NoError(t, err)
 	require.Equal(t, int64(2), deleted)
@@ -461,10 +467,12 @@ func TestUsageCleanupRepositoryDeleteUsageLogsBatchQueryError(t *testing.T) {
 	end := start.Add(24 * time.Hour)
 	filters := service.UsageCleanupFilters{StartTime: start, EndTime: end}
 
+	mock.ExpectQuery("SELECT id,created_at FROM usage_logs WHERE .*ORDER BY created_at ASC,id ASC LIMIT").WithArgs(start, end, 5).WillReturnRows(sqlmock.NewRows([]string{"id", "created_at"}).AddRow(1, start).AddRow(2, end))
+	expectCleanupBuckets(mock)
 	mock.ExpectQuery("DELETE FROM usage_logs").
-		WithArgs(start, end, 5).
+		WithArgs(start, end, "{1,2}", sqlmock.AnyArg()).
 		WillReturnError(sql.ErrConnDone)
-
+	mock.ExpectRollback()
 	_, err := repo.DeleteUsageLogsBatch(context.Background(), filters, 5)
 	require.Error(t, err)
 	require.NoError(t, mock.ExpectationsWereMet())
@@ -542,4 +550,31 @@ func TestBuildUsageCleanupWhereModelEmpty(t *testing.T) {
 
 	require.Equal(t, "created_at >= $1 AND created_at <= $2", where)
 	require.Equal(t, []any{start, end}, args)
+}
+
+func expectCleanupBuckets(mock sqlmock.Sqlmock) {
+	mock.ExpectExec("pg_advisory_xact_lock_shared.*INSERT INTO account_usage_financial_pending").WillReturnResult(sqlmock.NewResult(0, 2))
+	mock.ExpectBegin()
+	mock.ExpectExec("pg_advisory_xact_lock_shared.*ORDER BY bucket").WillReturnResult(sqlmock.NewResult(0, 2))
+	mock.ExpectQuery("SELECT NOT EXISTS.*account_usage_financial_pending").WillReturnRows(sqlmock.NewRows([]string{"ready"}).AddRow(true))
+}
+
+func TestUsageCleanupRepositoryDeleteUsageLogsBatchReselectsLostRows(t *testing.T) {
+	db, mock := newSQLMock(t)
+	start := time.Now().UTC()
+	filters := service.UsageCleanupFilters{StartTime: start, EndTime: start.Add(time.Hour)}
+	for i, limit := range []int{2, 1} {
+		rows := sqlmock.NewRows([]string{"id", "created_at"}).AddRow(i+1, start)
+		if i == 0 {
+			rows.AddRow(3, start)
+		}
+		mock.ExpectQuery("SELECT id,created_at FROM usage_logs").WithArgs(start, filters.EndTime, limit).WillReturnRows(rows)
+		expectCleanupBuckets(mock)
+		mock.ExpectQuery("DELETE FROM usage_logs").WillReturnRows(sqlmock.NewRows([]string{"created_at"}).AddRow(start))
+		mock.ExpectCommit()
+	}
+	n, err := (&usageCleanupRepository{sql: db}).DeleteUsageLogsBatch(t.Context(), filters, 2)
+	require.NoError(t, err)
+	require.Equal(t, int64(2), n)
+	require.NoError(t, mock.ExpectationsWereMet())
 }

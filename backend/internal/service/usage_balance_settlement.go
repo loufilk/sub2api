@@ -22,6 +22,8 @@ type BalanceSettlementBatch struct {
 }
 
 type BalanceSettlementResult struct {
+	DrainID            int64
+	BalanceBefore      *float64
 	UserID             int64
 	Amount, NewBalance float64
 	Notify             bool
@@ -180,8 +182,19 @@ func (p *UsageRecordWorkerPool) startBalanceSettlements(ctx context.Context, cfg
 						lastWarning = time.Now()
 					}
 				}
+				var delivered []int64
 				for _, result := range batch.Results {
-					cache.afterBalanceSettlement(cycle, result)
+					if cache.afterBalanceSettlement(cycle, result) == nil && result.DrainID != 0 && cycle.Err() == nil {
+						delivered = append(delivered, result.DrainID)
+					}
+				}
+				if len(delivered) > 0 {
+					receiver, ok := store.(interface {
+						AcknowledgeBalanceDrains(context.Context, []int64) error
+					})
+					if !ok || receiver.AcknowledgeBalanceDrains(cycle, delivered) != nil {
+						slog.Warn("billing drain receipt acknowledgement deferred", "count", len(delivered))
+					}
 				}
 				cancel()
 				timer.Reset(time.Until(next))
@@ -192,18 +205,23 @@ func (p *UsageRecordWorkerPool) startBalanceSettlements(ctx context.Context, cfg
 
 // These post-commit actions are best effort. A cache or notification failure
 // cannot re-enqueue a monetary event.
-func (s *BillingCacheService) afterBalanceSettlement(ctx context.Context, result BalanceSettlementResult) {
-	_ = s.InvalidateUserBalance(ctx, result.UserID)
+func (s *BillingCacheService) afterBalanceSettlement(ctx context.Context, result BalanceSettlementResult) error {
+	cacheErr := s.InvalidateUserBalance(ctx, result.UserID)
 	notifier, ok := s.balanceRejectionNotifier.(*BalanceNotifyService)
 	if !result.Notify || !ok || notifier == nil || s.userRepo == nil {
-		return
+		return cacheErr
 	}
 	user, err := s.userRepo.GetByID(ctx, result.UserID)
 	if err != nil {
-		return
+		return err
 	}
 	key := balanceNotifyDeductionKey(result.LastKey.APIKeyID, result.LastKey.RequestID)
-	notifier.CheckBalanceAfterDeductionWithKey(ctx, user, result.NewBalance+result.Amount, result.Amount, key)
+	if result.BalanceBefore != nil {
+		notifier.checkBalanceTransitionWithKey(ctx, user, *result.BalanceBefore, result.NewBalance, key)
+	} else {
+		notifier.CheckBalanceAfterDeductionWithKey(ctx, user, result.NewBalance+result.Amount, result.Amount, key)
+	}
+	return cacheErr
 }
 
 // On low effective balance only, give an enabled wallet a chance to settle
@@ -219,7 +237,7 @@ func (s *BillingCacheService) settleBeforeCredit(ctx context.Context, userID int
 			return nil, nil
 		}
 		for _, result := range batch.Results {
-			s.afterBalanceSettlement(cycle, result)
+			_ = s.afterBalanceSettlement(cycle, result)
 		}
 		return nil, nil
 	})

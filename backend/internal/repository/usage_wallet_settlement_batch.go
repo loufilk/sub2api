@@ -173,7 +173,7 @@ func (r *usageBillingRepository) settleWalletGroup(calls []*walletSettlementCall
 		var pg *pq.Error
 		rowError := errors.As(err, &pg) && (pg.Code.Class() == "22" || pg.Code.Class() == "23" || pg.Code == "P0001")
 		_, prior := err.(priorWalletClaims)
-		if !rowError && !prior && !errors.Is(err, errWalletSingles) {
+		if !rowError && !prior && !errors.Is(err, errWalletSingles) && !errors.Is(err, service.ErrUsageBillingRequestConflict) {
 			for _, c := range calls {
 				c.err = err
 			}
@@ -212,7 +212,14 @@ func (r *usageBillingRepository) commitWalletBatch(calls []*walletSettlementCall
 		return service.AtBillingStage(service.BillingStageAdmission, err)
 	}
 	defer release()
-	tx, err := r.db.BeginTx(ctx, nil)
+	var times []time.Time
+	if r.seedRollupBuckets {
+		times = make([]time.Time, len(input.logs))
+		for i := range input.logs {
+			times[i] = input.logs[i].CreatedAt
+		}
+	}
+	tx, err := r.beginUsageTx(ctx, times)
 	done := service.ObserveBillingTransaction(started, err)
 	defer done()
 	if err != nil {
@@ -236,14 +243,26 @@ func (r *usageBillingRepository) commitWalletBatch(calls []*walletSettlementCall
 	if err != nil {
 		return service.AtBillingStage(service.BillingStageQueue, err)
 	}
-	if err := applyBillingBatchQuotas(ctx, tx, user, cmds, applied, out); err != nil {
-		return service.AtBillingStage(service.BillingStageEffects, err)
-	}
 	if err := input.insertQuotes(ctx, tx); err != nil {
 		return service.AtBillingStage(service.BillingStageQuote, err)
 	}
+	if err := lockBatchGrants(ctx, tx, cmds, applied); err != nil {
+		return service.AtBillingStage(service.BillingStageUsage, err)
+	}
+	if r.seedRollupBuckets && len(input.logs) > 1 {
+		var refs usageForeignKeys
+		for i := range input.logs {
+			refs.add(&input.logs[i])
+		}
+		if err := refs.lock(ctx, tx); err != nil {
+			return service.AtBillingStage(service.BillingStageUsage, err)
+		}
+	}
 	if err := input.insertUsage(ctx, tx); err != nil {
 		return service.AtBillingStage(service.BillingStageUsage, err)
+	}
+	if err := applyBillingBatchQuotas(ctx, tx, user, cmds, applied, out); err != nil {
+		return service.AtBillingStage(service.BillingStageEffects, err)
 	}
 	// Acquire pending stripes last, in a stable order. Non-contiguous IDs
 	// can collide on one stripe even in a small batch.
@@ -305,6 +324,7 @@ func prepareWalletRows(calls []*walletSettlementCall) (*walletRows, error) {
 		rows.logs[i] = *c.usage
 		prepared[i] = prepareUsageLogInsert(&rows.logs[i])
 		rows.logs[i].RateMultiplier = prepared[i].rateMultiplier
+		rows.logs[i].CreatedAt = prepared[i].createdAt
 		rows.positions[usageBillingRequestKey{requestID: cmd.RequestID, apiKeyID: cmd.APIKeyID}] = i
 	}
 	// Reuse only the column/cast builder, never the best-effort writer.
@@ -315,10 +335,14 @@ func prepareWalletRows(calls []*walletSettlementCall) (*walletRows, error) {
 
 func (w *walletRows) enqueue(ctx context.Context, tx *sql.Tx, user int64) (pq.Int64Array, error) {
 	var ids pq.Int64Array
-	err := tx.QueryRowContext(ctx, `WITH queued AS (
+	err := tx.QueryRowContext(ctx, `WITH locked_user AS MATERIALIZED (
+		SELECT u.id FROM users u WHERE u.id=$1 AND u.deleted_at IS NULL AND u.subsite_id IS NULL FOR KEY SHARE OF u
+	), fenced AS MATERIALIZED (
+		SELECT u.id,`+creditProducerFence+` FROM locked_user u
+	), queued AS (
 		INSERT INTO billing_balance_settlements(request_id,api_key_id,request_fingerprint,user_id,amount_usd)
 		SELECT t.req,t.key_id,t.fp,u.id,t.amount
-		FROM (SELECT id FROM users WHERE id=$1 AND deleted_at IS NULL AND subsite_id IS NULL FOR KEY SHARE) u
+		FROM fenced u
 		CROSS JOIN unnest($2::text[],$3::bigint[],$4::text[],$5::numeric[]) AS t(req,key_id,fp,amount)
 		RETURNING id)
 		SELECT array_agg(id) FROM queued`, user, w.requests, w.keys, w.fingerprints, w.debits).Scan(&ids)
@@ -335,13 +359,54 @@ func (w *walletRows) insertQuotes(ctx context.Context, tx *sql.Tx) error {
 		SELECT req,key_id,fp,quoted,canonical,1 FROM unnest($1::text[],$2::bigint[],$3::text[],$4::numeric[],$5::numeric[])
 		AS t(req,key_id,fp,quoted,canonical)`, w.requests, w.keys, w.fingerprints, w.quotes, w.canonical)
 	if err != nil {
-		return err
+		return billingInsertError(err)
 	}
 	count, err := res.RowsAffected()
 	if err == nil && count != int64(len(w.keys)) {
 		return errWalletSingles
 	}
 	return err
+}
+
+// Pre-acquire multi-row FK locks in the same order as bulk writers.
+type usageForeignKeys struct{ keys, accounts []int64 }
+
+func (f *usageForeignKeys) add(log *service.UsageLog) {
+	f.keys = append(f.keys, log.APIKeyID)
+	f.accounts = append(f.accounts, log.AccountID)
+}
+
+func (f *usageForeignKeys) lock(ctx context.Context, tx *sql.Tx) error {
+	multiKey, multiAcc := false, false
+	for _, id := range f.keys {
+		if id != f.keys[0] {
+			multiKey = true
+			break
+		}
+	}
+	for _, id := range f.accounts {
+		if id != f.accounts[0] {
+			multiAcc = true
+			break
+		}
+	}
+	if len(f.keys) > 0 && (multiKey || multiAcc) {
+		// Include latest OAuth replacement keys under the already-held grant lock
+		// so FK prelocking never acquires api_keys out of ascending ID order.
+		if _, err := tx.ExecContext(ctx, `SELECT id FROM api_keys WHERE id IN (
+			SELECT unnest($1::bigint[]) UNION
+			(SELECT DISTINCT ON (b.grant_id) b.api_key_id FROM oauth_app_bindings b
+			 WHERE b.grant_id IN (`+managedGrants+`) ORDER BY b.grant_id, b.id DESC)
+		) ORDER BY id FOR KEY SHARE`, pq.Array(f.keys)); err != nil {
+			return err
+		}
+	}
+	if multiAcc {
+		if _, err := tx.ExecContext(ctx, `SELECT id FROM accounts WHERE id=ANY($1::bigint[]) ORDER BY id FOR KEY SHARE`, pq.Array(f.accounts)); err != nil {
+			return err
+		}
+	}
+	return nil
 }
 
 func (w *walletRows) insertUsage(ctx context.Context, tx *sql.Tx) error {

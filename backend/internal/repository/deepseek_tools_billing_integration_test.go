@@ -20,6 +20,7 @@ import (
 	"github.com/Wei-Shaw/sub2api/internal/service"
 	"github.com/gin-gonic/gin"
 	"github.com/google/uuid"
+	"github.com/redis/go-redis/v9"
 	"github.com/stretchr/testify/require"
 )
 
@@ -67,7 +68,8 @@ func TestDeepseekToolsPersistedBilling(t *testing.T) {
 	keys := NewAPIKeyRepository(client, db)
 	groups := NewGroupRepository(client, db)
 	accounts := NewAccountRepository(client, db, nil)
-	cache := NewBillingCache(rdb)
+	cache, ok := NewBillingCache(rdb).(*billingCache)
+	require.True(t, ok)
 	cfg := &config.Config{}
 	cfg.Runtime.Role = config.RuntimeRoleGateway
 	cfg.Default.RateMultiplier = 9 // deliberately distinct from both group rates
@@ -191,9 +193,14 @@ func TestDeepseekToolsPersistedBilling(t *testing.T) {
 				}
 				// Replay the same settlement identity, without forwarding again:
 				// durable usage and wallet/key debits must remain exactly once.
-				for attempt := 0; attempt < 2; attempt++ {
-					require.NoError(t, gateway.RecordDeepseekToolUsage(ctx, input, result.Usage))
+				charged := math.Round(tc.total*multiplier*1e8) / 1e8
+				require.NoError(t, gateway.RecordDeepseekToolUsage(ctx, input, result.Usage))
+				if reservation != nil {
+					cached, err := cache.GetUserBalance(ctx, user.ID)
+					require.NoError(t, err)
+					require.InDelta(t, 100-charged, cached, 1e-10)
 				}
+				require.NoError(t, gateway.RecordDeepseekToolUsage(ctx, input, result.Usage))
 				var storedModel, mode, platform string
 				var storedUser, storedKey, storedAccount, storedGroup int64
 				var total, actual, rate float64
@@ -205,7 +212,6 @@ func TestDeepseekToolsPersistedBilling(t *testing.T) {
 				require.Equal(t, service.PlatformDeepseek, platform)
 				require.Equal(t, multiplier, rate)
 				require.InDelta(t, tc.total, total, 1e-8)
-				charged := math.Round(tc.total*multiplier*1e8) / 1e8
 				require.InDelta(t, charged, actual, 1e-10)
 				var balance, quota, canonical string
 				require.NoError(t, db.QueryRowContext(ctx, "SELECT balance::text FROM users WHERE id=$1", user.ID).Scan(&balance))
@@ -228,7 +234,40 @@ func TestDeepseekToolsPersistedBilling(t *testing.T) {
 					holds, err := rdb.HGetAll(ctx, hkey).Result()
 					require.NoError(t, err)
 					require.Empty(t, holds)
-					cachedBalance, err := cache.GetUserBalance(ctx, user.ID)
+					// A duplicate invalidates rather than applying another delta.
+					// A delayed pre-debit fill must not resurrect the old balance.
+					_, err = cache.GetUserBalance(ctx, user.ID)
+					require.ErrorIs(t, err, redis.Nil)
+					require.NoError(t, cache.PopulateUserBalance(ctx, user.ID, 100))
+					_, err = cache.GetUserBalance(ctx, user.ID)
+					require.ErrorIs(t, err, redis.Nil)
+					// Drain this reader before expiry so a late write cannot
+					// masquerade as a fill from the subsequent read.
+					reader := service.NewBillingCacheService(NewBillingCache(rdb), users, nil, keys, nil, nil, cfg, nil)
+					fresh, err := reader.GetUserBalance(ctx, user.ID)
+					reader.Stop()
+					require.NoError(t, err)
+					require.InDelta(t, 100-charged, fresh, 1e-10)
+
+					_, err = cache.GetUserBalance(ctx, user.ID)
+					require.ErrorIs(t, err, redis.Nil)
+
+					// Simulate expiry only for this user's live fence.
+					fence := balanceFenceKey(user.ID)
+					ttl, err := rdb.PTTL(ctx, fence).Result()
+					require.NoError(t, err)
+					require.Positive(t, ttl)
+					expired, err := rdb.PExpire(ctx, fence, 0).Result()
+					require.NoError(t, err)
+					require.True(t, expired)
+					fresh, err = billingCache.GetUserBalance(ctx, user.ID)
+					require.NoError(t, err)
+					require.InDelta(t, 100-charged, fresh, 1e-10)
+					require.Eventually(t, func() bool {
+						cached, err := cache.GetUserBalance(ctx, user.ID)
+						return err == nil && math.Abs(100-charged-cached) <= 1e-10
+					}, 3*time.Second, 10*time.Millisecond)
+					cachedBalance, err := billingCache.GetUserBalance(ctx, user.ID)
 					require.NoError(t, err)
 					require.InDelta(t, 100-charged, cachedBalance, 1e-10)
 				}

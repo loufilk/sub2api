@@ -214,6 +214,14 @@ func (s *UsageCleanupService) executeTask(ctx context.Context, task *UsageCleanu
 
 		batchNum++
 		deleted, err := s.repo.DeleteUsageLogsBatch(ctx, task.Filters, batchSize)
+		if deleted > 0 {
+			deletedTotal += deleted
+			updateCtx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+			if err := s.repo.UpdateTaskProgress(updateCtx, task.ID, deletedTotal); err != nil {
+				logger.LegacyPrintf("service.usage_cleanup", "[UsageCleanup] task progress update failed: task=%d deleted_rows=%d err=%v", task.ID, deletedTotal, err)
+			}
+			cancel()
+		}
 		if err != nil {
 			if errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) {
 				// 任务被中断（例如服务停止/超时），保持 running 状态，后续通过 stale reclaim 续跑。
@@ -222,14 +230,6 @@ func (s *UsageCleanupService) executeTask(ctx context.Context, task *UsageCleanu
 			}
 			s.markTaskFailed(task.ID, deletedTotal, err)
 			return
-		}
-		deletedTotal += deleted
-		if deleted > 0 {
-			updateCtx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
-			if err := s.repo.UpdateTaskProgress(updateCtx, task.ID, deletedTotal); err != nil {
-				logger.LegacyPrintf("service.usage_cleanup", "[UsageCleanup] task progress update failed: task=%d deleted_rows=%d err=%v", task.ID, deletedTotal, err)
-			}
-			cancel()
 		}
 		if batchNum <= 3 || batchNum%20 == 0 || deleted < int64(batchSize) {
 			logger.LegacyPrintf("service.usage_cleanup", "[UsageCleanup] task batch done: task=%d batch=%d deleted=%d deleted_total=%d", task.ID, batchNum, deleted, deletedTotal)

@@ -1,11 +1,15 @@
 package repository
 
 import (
+	"cmp"
 	"context"
 	"errors"
 	"fmt"
+	"slices"
 	"strings"
 	"time"
+
+	"entgo.io/ent/dialect"
 
 	dbent "github.com/Wei-Shaw/sub2api/ent"
 	"github.com/Wei-Shaw/sub2api/ent/userplatformquota"
@@ -82,6 +86,17 @@ func NewUserPlatformQuotaRepository(client *dbent.Client) UserPlatformQuotaRepos
 	return &userPlatformQuotaRepository{client: client}
 }
 
+// Materialize the owners in user order before locking quota rows. The
+// INSERT also takes user FK locks first, just like UpsertForUser.
+const quotaWriterLocks = `, owners AS MATERIALIZED (
+    SELECT user_id, pg_advisory_xact_lock(hashtextextended('upq:' || user_id::text,0))
+    FROM quota_users ORDER BY user_id
+), locked AS MATERIALIZED (
+    SELECT q.id, i.* FROM owners o JOIN user_platform_quotas q ON q.user_id=o.user_id AND q.deleted_at IS NULL
+    JOIN input i ON i.user_id=q.user_id AND i.platform=q.platform
+    ORDER BY o.user_id,q.id FOR NO KEY UPDATE OF q
+) `
+
 // BulkInsertInitial 用原生 SQL ON CONFLICT 实现幂等批量插入。
 // 仅插入 limit_usd 与元数据，usage_usd 用 DB 默认 0，window_start 留 NULL。
 // 三档限额全空的记录视为未配置，跳过不插入。
@@ -100,10 +115,16 @@ func (r *userPlatformQuotaRepository) BulkInsertInitial(ctx context.Context, rec
 		return err
 	}
 
+	slices.SortStableFunc(records, func(a, b UserPlatformQuotaRecord) int {
+		if a.UserID != b.UserID {
+			return cmp.Compare(a.UserID, b.UserID)
+		}
+		return cmp.Compare(a.Platform, b.Platform)
+	})
 	client := clientFromContext(ctx, r.client)
 
 	var sb strings.Builder
-	_, _ = sb.WriteString("INSERT INTO user_platform_quotas (user_id, platform, daily_limit_usd, weekly_limit_usd, monthly_limit_usd, daily_usage_usd, weekly_usage_usd, monthly_usage_usd, created_at, updated_at) VALUES ")
+	_, _ = sb.WriteString(`WITH input(user_id,platform,daily,weekly,monthly,at_time) AS (VALUES `)
 	args := make([]any, 0, len(records)*6)
 	// 统一时间戳：避免循环内多次 time.Now() 让同一批记录的 created_at/updated_at
 	// 出现亚毫秒级偏差（与 UpsertForUser 的 now := time.Now() 风格一致）。
@@ -113,8 +134,8 @@ func (r *userPlatformQuotaRepository) BulkInsertInitial(ctx context.Context, rec
 		if i > 0 {
 			_, _ = sb.WriteString(",")
 		}
-		fmt.Fprintf(&sb, "($%d,$%d,$%d,$%d,$%d,0,0,0,$%d,$%d)",
-			base+1, base+2, base+3, base+4, base+5, base+6, base+6)
+		fmt.Fprintf(&sb, "($%d::bigint,$%d::varchar,$%d::numeric,$%d::numeric,$%d::numeric,$%d::timestamptz)",
+			base+1, base+2, base+3, base+4, base+5, base+6)
 		args = append(args,
 			rec.UserID, rec.Platform,
 			rec.DailyLimitUSD, rec.WeeklyLimitUSD, rec.MonthlyLimitUSD,
@@ -123,7 +144,14 @@ func (r *userPlatformQuotaRepository) BulkInsertInitial(ctx context.Context, rec
 	}
 	// 精确命中 partial unique index（deleted_at IS NULL），避免对软删记录的歧义冲突。
 	// 条件覆盖：仅在现有 limit 为 NULL 时才写入 EXCLUDED，否则保留现有非 NULL 值。
-	_, _ = sb.WriteString(` ON CONFLICT (user_id, platform) WHERE deleted_at IS NULL
+	_, _ = sb.WriteString(`), quota_users AS MATERIALIZED (
+        SELECT id AS user_id FROM users WHERE id IN (SELECT user_id FROM input) ORDER BY id FOR KEY SHARE
+    )` + quotaWriterLocks + `
+    INSERT INTO user_platform_quotas (user_id,platform,daily_limit_usd,weekly_limit_usd,monthly_limit_usd,daily_usage_usd,weekly_usage_usd,monthly_usage_usd,created_at,updated_at)
+    SELECT i.user_id,i.platform,i.daily,i.weekly,i.monthly,0,0,0,i.at_time,i.at_time
+    FROM input i CROSS JOIN (SELECT count(*) FROM owners) owner_barrier CROSS JOIN (SELECT count(*) FROM locked) barrier
+    ORDER BY i.user_id,i.platform
+    ON CONFLICT (user_id, platform) WHERE deleted_at IS NULL
 		DO UPDATE SET
 			daily_limit_usd   = COALESCE(user_platform_quotas.daily_limit_usd, EXCLUDED.daily_limit_usd),
 			weekly_limit_usd  = COALESCE(user_platform_quotas.weekly_limit_usd, EXCLUDED.weekly_limit_usd),
@@ -182,6 +210,17 @@ func (r *userPlatformQuotaRepository) ListByUser(ctx context.Context, userID int
 	return r.readEffective(ctx, userID, "")
 }
 
+func lockQuotaWriter(ctx context.Context, client *dbent.Client, userID int64) error {
+	if client.Driver().Dialect() != dialect.Postgres {
+		return nil
+	}
+	if _, err := client.ExecContext(ctx, "SELECT 1 FROM users WHERE id = $1 FOR KEY SHARE", userID); err != nil {
+		return err
+	}
+	_, err := client.ExecContext(ctx, "SELECT "+billingQuotaLock, userID)
+	return err
+}
+
 // IncrementUsageWithReset 原子累加 cost 到 (user, platform) 三个窗口的 *_usage_usd。
 // 行为：
 //   - 记录存在：在事务内 SELECT FOR UPDATE，按 (prev_window_start vs current_window_start)
@@ -190,6 +229,9 @@ func (r *userPlatformQuotaRepository) ListByUser(ctx context.Context, userID int
 //     不存在的行等价于不限额，没有可累加的对象。
 func (r *userPlatformQuotaRepository) IncrementUsageWithReset(ctx context.Context, userID int64, platform string, cost float64, now time.Time) error {
 	return r.withTx(ctx, func(txCtx context.Context, txClient *dbent.Client) error {
+		if err := lockQuotaWriter(txCtx, txClient, userID); err != nil {
+			return err
+		}
 		existing, err := txClient.UserPlatformQuota.Query().
 			Where(
 				userplatformquota.UserIDEQ(userID),
@@ -242,6 +284,9 @@ func (r *userPlatformQuotaRepository) ResetExpiredWindow(ctx context.Context, us
 		return fmt.Errorf("unknown window %q", window)
 	}
 	return r.withTx(ctx, func(txCtx context.Context, client *dbent.Client) error {
+		if err := lockQuotaWriter(txCtx, client, userID); err != nil {
+			return err
+		}
 		rows, err := client.QueryContext(txCtx, "UPDATE user_platform_quotas SET "+window+"_usage_usd=0,"+window+"_window_start=$3 WHERE user_id=$1 AND platform=$2 AND deleted_at IS NULL RETURNING id", userID, platform, newStart)
 		if err != nil {
 			return err
@@ -322,6 +367,11 @@ func (r *userPlatformQuotaRepository) UpsertForUser(ctx context.Context, userID 
 		return err
 	}
 	return r.withTx(ctx, func(txCtx context.Context, txClient *dbent.Client) error {
+		// Take the FK lock before quota locks, including when a later insert
+		// would be the first operation referencing this user.
+		if err := lockQuotaWriter(txCtx, txClient, userID); err != nil {
+			return err
+		}
 		if _, err := txClient.ExecContext(txCtx, lockActivePlatformQuotasSQL, userID); err != nil {
 			return err
 		}
@@ -440,6 +490,13 @@ func (r *userPlatformQuotaRepository) BatchSnapshotUsage(ctx context.Context, sn
 		return nil
 	}
 
+	snapshots = slices.Clone(snapshots)
+	slices.SortStableFunc(snapshots, func(a, b UserPlatformQuotaSnapshot) int {
+		if a.UserID != b.UserID {
+			return cmp.Compare(a.UserID, b.UserID)
+		}
+		return cmp.Compare(a.Platform, b.Platform)
+	})
 	client := clientFromContext(ctx, r.client)
 
 	for start := 0; start < len(snapshots); start += batchRows {
@@ -450,17 +507,8 @@ func (r *userPlatformQuotaRepository) BatchSnapshotUsage(ctx context.Context, sn
 		batch := snapshots[start:end]
 
 		var sb strings.Builder
-		_, _ = sb.WriteString(
-			"UPDATE user_platform_quotas AS q SET" +
-				"  daily_usage_usd      = v.daily_usage_usd," +
-				"  weekly_usage_usd     = v.weekly_usage_usd," +
-				"  monthly_usage_usd    = v.monthly_usage_usd," +
-				"  daily_window_start   = v.daily_window_start," +
-				"  weekly_window_start  = v.weekly_window_start," +
-				"  monthly_window_start = v.monthly_window_start," +
-				"  updated_at           = $1" +
-				" FROM (VALUES ")
-
+		_, _ = sb.WriteString(`WITH input(user_id,platform,daily_usage_usd,weekly_usage_usd,monthly_usage_usd,
+        daily_window_start,weekly_window_start,monthly_window_start) AS (VALUES `)
 		// $1 = now（共用）；每行 8 个 per-row 参，从 $2 起连续编号。
 		// VALUES 里的占位符显式转型，避免 Postgres 对多行 VALUES 推断不出参数类型。
 		args := []any{now}
@@ -478,10 +526,11 @@ func (r *userPlatformQuotaRepository) BatchSnapshotUsage(ctx context.Context, sn
 			)
 		}
 
-		_, _ = sb.WriteString(
-			") AS v(user_id, platform, daily_usage_usd, weekly_usage_usd, monthly_usage_usd," +
-				" daily_window_start, weekly_window_start, monthly_window_start)" +
-				" WHERE q.user_id = v.user_id AND q.platform = v.platform AND q.deleted_at IS NULL")
+		_, _ = sb.WriteString(`), quota_users AS MATERIALIZED (SELECT DISTINCT user_id FROM input)` + quotaWriterLocks + `
+        UPDATE user_platform_quotas AS q SET daily_usage_usd=v.daily_usage_usd,weekly_usage_usd=v.weekly_usage_usd,
+        monthly_usage_usd=v.monthly_usage_usd,daily_window_start=v.daily_window_start,
+        weekly_window_start=v.weekly_window_start,monthly_window_start=v.monthly_window_start,updated_at=$1
+        FROM locked v WHERE q.id=v.id`)
 
 		if _, err := client.ExecContext(ctx, sb.String(), args...); err != nil {
 			return err

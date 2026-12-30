@@ -87,8 +87,8 @@ func (r *userGroupRateRepository) GetAgentSellingMultipliers(ctx context.Context
 	return out, rows.Err()
 }
 
-// This is called only after the deduplicated debit was applied in this tx.
-// There is deliberately no trigger on usage_logs: a usage log is not proof of payment.
+// Usage settlement inserts this alongside the quote before taking mutable
+// row locks. It commits atomically with the debit and rolls back on failure.
 func insertAgentSettlement(ctx context.Context, tx *sql.Tx, cmd *service.UsageBillingCommand) error {
 	s := cmd.AgentPricing
 	if s == nil {
@@ -102,5 +102,5 @@ func insertAgentSettlement(ctx context.Context, tx *sql.Tx, cmd *service.UsageBi
  actual_cost,purchase_multiplier,sell_multiplier,base_cost,purchase_amount,commission_amount,subsite_id)
  VALUES($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12)`, cmd.RequestID, cmd.APIKeyID, cmd.UserID, s.AgentUserID, s.GroupID,
 		s.CustomerCost, s.PurchaseMultiplier, s.SellMultiplier, s.BaseCost, s.PurchaseAmount, s.CommissionAmount, s.SubsiteID)
-	return err
+	return billingInsertError(err)
 }

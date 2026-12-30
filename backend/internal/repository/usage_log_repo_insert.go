@@ -1,11 +1,13 @@
 package repository
 
 import (
+	"cmp"
 	"context"
 	"database/sql"
 	"encoding/json"
 	"errors"
 	"fmt"
+	"slices"
 	"strconv"
 	"strings"
 	"sync/atomic"
@@ -14,12 +16,13 @@ import (
 	dbent "github.com/Wei-Shaw/sub2api/ent"
 	"github.com/Wei-Shaw/sub2api/internal/pkg/logger"
 	"github.com/Wei-Shaw/sub2api/internal/service"
+	"github.com/lib/pq"
 )
 
 // usageLogInsertArgTypes must stay in the same order as:
 //  1. prepareUsageLogInsert().args
 //  2. every INSERT/CTE VALUES column list in this file
-//  3. execUsageLogInsertNoResult placeholder positions
+//  3. usageLogInsertNoReturningSQL placeholder positions
 //  4. scanUsageLog selected column order (via usageLogSelectColumns)
 //
 // When adding a usage_logs column, update all of those call sites together.
@@ -127,11 +130,65 @@ type usageLogBestEffortRequest struct {
 }
 
 type usageLogInsertPrepared struct {
-	createdAt      time.Time
-	requestID      string
-	rateMultiplier float64
-	requestType    int16
-	args           []any
+	userID, accountID, apiKeyID int64
+	createdAt                   time.Time
+	requestID                   string
+	rateMultiplier              float64
+	requestType                 int16
+	args                        []any
+}
+
+func compareUsageInsert(a, b usageLogInsertPrepared) int {
+	return cmp.Or(cmp.Compare(a.accountID, b.accountID), cmp.Compare(a.apiKeyID, b.apiKeyID), cmp.Compare(a.requestID, b.requestID))
+}
+
+func execStandaloneUsageBatchWithOrderedFKs(ctx context.Context, db *sql.DB, items []usageLogInsertPrepared, fn func(context.Context, *sql.Tx) error) error {
+	var users []int64
+	var refs usageForeignKeys
+	for _, it := range items {
+		if it.userID > 0 {
+			users = append(users, it.userID)
+		}
+		refs.keys = append(refs.keys, it.apiKeyID)
+		refs.accounts = append(refs.accounts, it.accountID)
+	}
+	multiKey, multiAcc := false, false
+	for _, id := range refs.keys {
+		if id != refs.keys[0] {
+			multiKey = true
+			break
+		}
+	}
+	for _, id := range refs.accounts {
+		if id != refs.accounts[0] {
+			multiAcc = true
+			break
+		}
+	}
+	tx, err := db.BeginTx(ctx, nil)
+	if err != nil {
+		return err
+	}
+	defer func() { _ = tx.Rollback() }()
+	if len(users) > 0 && (multiKey || multiAcc) {
+		if _, err := tx.ExecContext(ctx, `SELECT id FROM users WHERE id=ANY($1::bigint[]) ORDER BY id FOR KEY SHARE`, pq.Array(users)); err != nil {
+			return err
+		}
+	}
+	if len(refs.keys) > 0 && (multiKey || multiAcc) {
+		if _, err := tx.ExecContext(ctx, `SELECT id FROM api_keys WHERE id=ANY($1::bigint[]) ORDER BY id FOR KEY SHARE`, pq.Array(refs.keys)); err != nil {
+			return err
+		}
+	}
+	if multiAcc {
+		if _, err := tx.ExecContext(ctx, `SELECT id FROM accounts WHERE id=ANY($1::bigint[]) ORDER BY id FOR KEY SHARE`, pq.Array(refs.accounts)); err != nil {
+			return err
+		}
+	}
+	if err := fn(ctx, tx); err != nil {
+		return err
+	}
+	return tx.Commit()
 }
 
 type usageLogBatchState struct {
@@ -621,21 +678,44 @@ func (r *usageLogRepository) flushBestEffortBatch(db *sql.DB, batch []usageLogBe
 	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 	defer cancel()
 
-	query, args := buildUsageLogBestEffortInsertQuery(preparedList)
-	if _, err := db.ExecContext(ctx, query, args...); err != nil {
-		logger.LegacyPrintf("repository.usage_log", "best-effort batch insert failed: %v", err)
-		for _, group := range groupOrder {
-			singleErr := execUsageLogInsertNoResult(ctx, db, group.prepared)
-			if singleErr != nil {
-				logger.LegacyPrintf("repository.usage_log", "best-effort single fallback insert failed: %v", singleErr)
-			} else if group.prepared.requestID != "" && r != nil && r.bestEffortRecent != nil {
-				r.bestEffortRecent.SetDefault(group.key, struct{}{})
+	slices.SortStableFunc(preparedList, compareUsageInsert)
+	if len(preparedList) > 1 {
+		if err := execStandaloneUsageBatchWithOrderedFKs(ctx, db, preparedList, func(execCtx context.Context, tx *sql.Tx) error {
+			query, args := buildUsageLogBestEffortInsertQuery(preparedList)
+			_, execErr := tx.ExecContext(execCtx, query, args...)
+			return execErr
+		}); err != nil {
+			logger.LegacyPrintf("repository.usage_log", "best-effort batch insert failed: %v", err)
+			for _, group := range groupOrder {
+				singleErr := execUsageLogInsertNoResult(ctx, db, group.prepared)
+				if singleErr != nil {
+					logger.LegacyPrintf("repository.usage_log", "best-effort single fallback insert failed: %v", singleErr)
+				} else if group.prepared.requestID != "" && r != nil && r.bestEffortRecent != nil {
+					r.bestEffortRecent.SetDefault(group.key, struct{}{})
+				}
+				for _, req := range group.reqs {
+					sendUsageLogBestEffortResult(req.resultCh, singleErr)
+				}
 			}
-			for _, req := range group.reqs {
-				sendUsageLogBestEffortResult(req.resultCh, singleErr)
-			}
+			return
 		}
-		return
+	} else {
+		query, args := buildUsageLogBestEffortInsertQuery(preparedList)
+		if _, err := db.ExecContext(ctx, query, args...); err != nil {
+			logger.LegacyPrintf("repository.usage_log", "best-effort batch insert failed: %v", err)
+			for _, group := range groupOrder {
+				singleErr := execUsageLogInsertNoResult(ctx, db, group.prepared)
+				if singleErr != nil {
+					logger.LegacyPrintf("repository.usage_log", "best-effort single fallback insert failed: %v", singleErr)
+				} else if group.prepared.requestID != "" && r != nil && r.bestEffortRecent != nil {
+					r.bestEffortRecent.SetDefault(group.key, struct{}{})
+				}
+				for _, req := range group.reqs {
+					sendUsageLogBestEffortResult(req.resultCh, singleErr)
+				}
+			}
+			return
+		}
 	}
 	for _, group := range groupOrder {
 		if group.prepared.requestID != "" && r != nil && r.bestEffortRecent != nil {
@@ -671,9 +751,20 @@ func (r *usageLogRepository) batchInsertUsageLogs(db *sql.DB, keys []string, pre
 	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 	defer cancel()
 
+	slices.SortFunc(keys, func(a, b string) int { return compareUsageInsert(preparedByKey[a], preparedByKey[b]) })
 	query, args := buildUsageLogBatchInsertQuery(keys, preparedByKey)
 	var payload []byte
-	if err := db.QueryRowContext(ctx, query, args...).Scan(&payload); err != nil {
+	if len(keys) > 1 {
+		preparedList := make([]usageLogInsertPrepared, len(keys))
+		for i, k := range keys {
+			preparedList[i] = preparedByKey[k]
+		}
+		if err := execStandaloneUsageBatchWithOrderedFKs(ctx, db, preparedList, func(execCtx context.Context, tx *sql.Tx) error {
+			return tx.QueryRowContext(execCtx, query, args...).Scan(&payload)
+		}); err != nil {
+			return nil, nil, true, err
+		}
+	} else if err := db.QueryRowContext(ctx, query, args...).Scan(&payload); err != nil {
 		return nil, nil, true, err
 	}
 	var rows []usageLogBatchRow
@@ -1235,8 +1326,7 @@ func buildUsageLogBestEffortInsertQuery(preparedList []usageLogInsertPrepared) (
 	return query.String(), args
 }
 
-func execUsageLogInsertNoResult(ctx context.Context, sqlq sqlExecutor, prepared usageLogInsertPrepared) error {
-	_, err := sqlq.ExecContext(ctx, `
+const usageLogInsertNoReturningSQL = `
 		INSERT INTO usage_logs (
 			user_id,
 			api_key_id,
@@ -1317,8 +1407,34 @@ func execUsageLogInsertNoResult(ctx context.Context, sqlq sqlExecutor, prepared 
 			$26, $27, $28, $29, $30, $31, $32, $33, $34, $35, $36, $37, $38, $39, $40, $41, $42, $43, $44, $45, $46, $47, $48, $49, $50, $51, $52, $53, $54, $55, $56, $57, $58, $59, $60, $61, $62, $63, $64, $65, $66, $67, $68, $69, $70
 		)
 		ON CONFLICT (request_id, api_key_id) DO NOTHING
-	`, prepared.args...)
-	return err
+	`
+
+func execUsageLogBatchStrict(ctx context.Context, tx *sql.Tx, batch []usageLogInsertPrepared) error {
+	query, args := buildUsageLogBestEffortInsertQuery(batch)
+	res, err := tx.ExecContext(ctx, query, args...)
+	if err != nil {
+		return err
+	}
+	return requireUsageRows(res, int64(len(batch)))
+}
+
+func execUsageLogInsertNoResult(ctx context.Context, sqlq sqlExecutor, prepared usageLogInsertPrepared, requireInserted ...bool) error {
+	res, err := sqlq.ExecContext(ctx, usageLogInsertNoReturningSQL, prepared.args...)
+	if err != nil || len(requireInserted) == 0 || !requireInserted[0] {
+		return err
+	}
+	return requireUsageRows(res, 1)
+}
+
+func requireUsageRows(res sql.Result, expected int64) error {
+	n, err := res.RowsAffected()
+	if err != nil {
+		return err
+	}
+	if n != expected {
+		return service.ErrUsageBillingRequestConflict
+	}
+	return nil
 }
 
 func prepareUsageLogInsert(log *service.UsageLog) usageLogInsertPrepared {
@@ -1390,6 +1506,7 @@ func prepareUsageLogInsert(log *service.UsageLog) usageLogInsertPrepared {
 	}
 
 	return usageLogInsertPrepared{
+		userID: log.UserID, accountID: log.AccountID, apiKeyID: log.APIKeyID,
 		createdAt:      createdAt,
 		requestID:      requestID,
 		rateMultiplier: rateMultiplier,

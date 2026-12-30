@@ -161,6 +161,8 @@ type usageLogBestEffortWriter interface {
 
 // postUsageBillingParams 统一扣费所需的参数
 type postUsageBillingParams struct {
+	balanceVersion        int64
+	waitForCache          bool
 	Cost                  *CostBreakdown
 	User                  *User
 	APIKey                *APIKey
@@ -263,9 +265,16 @@ func postUsageBilling(ctx context.Context, p *postUsageBillingParams, deps *bill
 	} else {
 		if cost.ActualCost > 0 {
 			if err := deps.userRepo.DeductBalance(billingCtx, p.User.ID, cost.ActualCost); err != nil {
+				InflightReservationFromContext(ctx).HoldUntilExpiry()
+				if deps.billingCacheService != nil {
+					invCtx, stop := detachedBillingContext(ctx)
+					err = errors.Join(err, deps.billingCacheService.InvalidateUserBalance(invCtx, p.User.ID))
+					stop()
+				}
 				slog.Error("deduct balance failed", "user_id", p.User.ID, "error", err)
 			} else if deps.billingCacheService != nil {
 				if err := deps.billingCacheService.InvalidateUserBalance(billingCtx, p.User.ID); err != nil {
+					InflightReservationFromContext(ctx).HoldUntilExpiry()
 					slog.Warn("invalidate balance cache after legacy deduction failed", "user_id", p.User.ID, "error", err)
 				}
 			}
@@ -473,6 +482,10 @@ func applyUsageBilling(ctx context.Context, requestID string, usageLog *UsageLog
 	defer func() {
 		if billingErr != nil {
 			TeamRequestFromContext(ctx).Hold()
+			if BillingRemainsRecoverable(billingErr) || errors.Is(billingErr, ErrUsageBillingOutcomeUnknown) ||
+				(!BillingReceiptConfirmed(billingErr) && !errors.Is(billingErr, ErrUsageBillingRequestConflict)) {
+				InflightReservationFromContext(ctx).HoldUntilExpiry()
+			}
 			billingErr = observeBillingFailure(billingErr, requestID, BillingStageApply)
 		}
 	}()
@@ -531,11 +544,19 @@ func applyUsageBilling(ctx context.Context, requestID string, usageLog *UsageLog
 	billingCtx, cancel := detachedBillingContext(ctx)
 	defer cancel()
 
+	if cmd.TeamID == nil && cmd.BalanceCost > 0 && deps.billingCacheService != nil {
+		verCtx, verCancel := context.WithTimeout(billingCtx, 100*time.Millisecond)
+		p.balanceVersion = deps.billingCacheService.ObserveBalanceCacheVersion(verCtx, p.User.ID)
+		verCancel()
+	}
 	if durable, ok := repo.(DurableUsageBillingRepository); ok && usageLog != nil {
 		return applyDurableUsageBilling(billingCtx, durable, cmd, usageLog, p, deps)
 	}
 	result, err := repo.Apply(billingCtx, cmd)
 	if err != nil {
+		if BillingReceiptConfirmed(err) {
+			invalidateConfirmedBilling(ctx, repo, cmd, usageLog, p, deps)
+		}
 		return false, err
 	}
 
@@ -549,16 +570,38 @@ func applyUsageBilling(ctx context.Context, requestID string, usageLog *UsageLog
 	defer finalizeCancel()
 
 	if result.APIKeyQuotaExhausted {
-		if invalidator, ok := p.APIKeyService.(apiKeyAuthCacheInvalidator); ok && p.APIKey != nil && p.APIKey.Key != "" {
-			invalidator.InvalidateAuthCacheByKey(finalizeCtx, p.APIKey.Key)
-		}
+		invalidateExhaustedBillingKey(finalizeCtx, p)
 	}
 
 	finalizePostUsageBilling(finalizeCtx, p, deps, result)
 	return true, nil
 }
 
-func finalizePostUsageBilling(ctx context.Context, p *postUsageBillingParams, deps *billingDeps, result *UsageBillingApplyResult) {
+func invalidateExhaustedBillingKey(ctx context.Context, p *postUsageBillingParams) error {
+	if p.APIKey == nil {
+		return nil
+	}
+	if byKey, ok := p.APIKeyService.(interface {
+		InvalidateAuthCacheByKeyChecked(context.Context, string) error
+	}); ok && p.APIKey.Key != "" {
+		if err := byKey.InvalidateAuthCacheByKeyChecked(ctx, p.APIKey.Key); err != nil {
+			InflightReservationFromContext(ctx).HoldUntilExpiry()
+			return err
+		}
+	} else if checked, ok := p.APIKeyService.(interface {
+		InvalidateAuthCacheByUserIDChecked(context.Context, int64) error
+	}); ok {
+		if err := checked.InvalidateAuthCacheByUserIDChecked(ctx, p.User.ID); err != nil {
+			InflightReservationFromContext(ctx).HoldUntilExpiry()
+			return err
+		}
+	} else if auth, ok := p.APIKeyService.(apiKeyAuthCacheInvalidator); ok && p.APIKey.Key != "" {
+		auth.InvalidateAuthCacheByKey(ctx, p.APIKey.Key)
+	}
+	return nil
+}
+
+func finalizePostUsageBilling(ctx context.Context, p *postUsageBillingParams, deps *billingDeps, result *UsageBillingApplyResult) (cacheErr error) {
 	if p == nil || p.Cost == nil || deps == nil {
 		return
 	}
@@ -570,6 +613,7 @@ func finalizePostUsageBilling(ctx context.Context, p *postUsageBillingParams, de
 		// successful cache invalidation.
 		if p.APIKey != nil && deps.billingCacheService != nil {
 			if err := deps.billingCacheService.InvalidateAPIKeyRateLimit(ctx, p.APIKey.ID); err != nil {
+				cacheErr = err
 				logger.LegacyPrintf("service.gateway", "Warning: invalidate simple-mode api key rate-limit cache failed for key %d: %v", p.APIKey.ID, err)
 			}
 		}
@@ -577,10 +621,14 @@ func finalizePostUsageBilling(ctx context.Context, p *postUsageBillingParams, de
 		return
 	}
 
+	// A concurrent reader may have already cached the committed SQL value.
+	// Replaying a delta would charge that window twice. Revoke pending fills
+	// too, and propagate failure to the cache-only retry path.
+	if p.Cost.ActualCost > 0 && p.APIKey != nil && p.APIKey.HasRateLimits() && deps.billingCacheService != nil {
+		cacheErr = deps.billingCacheService.InvalidateAPIKeyRateLimit(ctx, p.APIKey.ID)
+	}
+
 	if p.APIKey != nil && p.APIKey.TeamID != nil {
-		if p.APIKey.HasRateLimits() && deps.billingCacheService != nil {
-			deps.billingCacheService.QueueUpdateAPIKeyRateLimitUsage(p.APIKey.ID, p.Cost.ActualCost)
-		}
 		if deps.deferredService != nil && p.Account != nil {
 			deps.deferredService.ScheduleLastUsedUpdate(p.Account.ID)
 		}
@@ -592,25 +640,25 @@ func finalizePostUsageBilling(ctx context.Context, p *postUsageBillingParams, de
 			deps.billingCacheService.QueueUpdateSubscriptionUsage(p.User.ID, *p.APIKey.GroupID, p.Cost.ActualCost)
 		}
 	} else if p.Cost.ActualCost > 0 && p.User != nil {
-		syncBalanceCacheAfterDeduction(ctx, p, deps, result)
-	}
-
-	if p.Cost.ActualCost > 0 && p.APIKey != nil && p.APIKey.HasRateLimits() && deps.billingCacheService != nil {
-		deps.billingCacheService.QueueUpdateAPIKeyRateLimitUsage(p.APIKey.ID, p.Cost.ActualCost)
+		cacheErr = errors.Join(cacheErr, syncBalanceCacheAfterDeduction(ctx, p, deps, result))
 	}
 
 	deps.deferredService.ScheduleLastUsedUpdate(p.Account.ID)
 
-	// Platform quota 累加：仅在 standard（余额）模式生效；订阅模式豁免；仅对有 limit 的用户写
-	// Redis 同步写 + DB 异步持久化（flag=false 降级）或 flusher 异步刷（flag=true）:
-	//   - HasUserPlatformQuotaLimit 守卫:无 limit 的公司跳过,避免无效写入 + 浪费 Redis 容量
-	//   - Redis 同步:确保下次 preflight 立即看到最新 usage,把 TOCTOU 超支窗口
-	//     限制在并发 in-flight 请求数量内（旧实现的异步入队会让超支无限累积直到 worker 处理）
-	//   - DB 异步(flusher_enabled=false):在独立 goroutine 中走 detached context,失败用 ALERT log 触发 oncall 对账
-	//   - flusher_enabled=true:不直写 DB,由 flusher 异步批量刷（markDirty 已在 IncrementUserPlatformQuotaUsage 内部完成）
-	if result != nil && result.PlatformQuotaApplied && deps.billingCacheService != nil && p.User != nil {
-		if err := deps.billingCacheService.InvalidateDurablePlatformQuota(ctx, p.User.ID, p.Platform); err != nil {
-			logger.LegacyPrintf("service.gateway", "durable platform quota cache invalidation failed: %v", err)
+	// A durable miss is final. A limit created after settlement must not
+	// receive this charge through the legacy Redis/DB path.
+	if result != nil && (result.PlatformQuotaApplied || result.PlatformQuotaEvaluated) {
+		if result.PlatformQuotaApplied && deps.billingCacheService != nil && p.User != nil {
+			if ctx.Err() != nil {
+				var cancel context.CancelFunc
+				ctx, cancel = detachedBillingContext(ctx)
+				defer cancel()
+			}
+			if err := deps.billingCacheService.InvalidateDurablePlatformQuota(ctx, p.User.ID, p.Platform); err != nil {
+				cacheErr = errors.Join(cacheErr, err)
+				InflightReservationFromContext(ctx).HoldUntilExpiry()
+				logger.LegacyPrintf("service.gateway", "durable platform quota cache invalidation failed: %v", err)
+			}
 		}
 	} else if !p.IsSubscriptionBill && p.Platform != "" && p.Cost.ActualCost > 0 && p.User != nil && deps.userPlatformQuotaRepo != nil && deps.billingCacheService != nil {
 		if deps.billingCacheService.HasUserPlatformQuotaLimit(ctx, p.User.ID, p.Platform) {
@@ -645,39 +693,53 @@ func finalizePostUsageBilling(ctx context.Context, p *postUsageBillingParams, de
 		go notifyBalanceLow(p, deps, result)
 	}
 	go notifyAccountQuota(p, deps, result)
+	return cacheErr
 }
 
-func syncBalanceCacheAfterDeduction(ctx context.Context, p *postUsageBillingParams, deps *billingDeps, result *UsageBillingApplyResult) {
+func syncBalanceCacheAfterDeduction(ctx context.Context, p *postUsageBillingParams, deps *billingDeps, result *UsageBillingApplyResult) error {
 	if p == nil || p.Cost == nil || p.User == nil || deps == nil || deps.billingCacheService == nil {
-		return
+		return nil
 	}
 	if result != nil && result.BalanceQueued {
 		// Admission reads the ledger less pending debits. Never replay a Redis delta.
-		_ = deps.billingCacheService.InvalidateUserBalance(ctx, p.User.ID)
-		return
+		err := deps.billingCacheService.InvalidateUserBalance(ctx, p.User.ID)
+		if err != nil {
+			InflightReservationFromContext(ctx).HoldUntilExpiry()
+		}
+		return err
 	}
 	if result != nil && (result.AutoCreditIssued || result.NewBalance != nil && deps.billingCacheService.balanceBelowEligibilityThreshold(*result.NewBalance)) {
-		if err := deps.billingCacheService.InvalidateUserBalance(ctx, p.User.ID); err != nil {
+		err := deps.billingCacheService.InvalidateUserBalance(ctx, p.User.ID)
+		if err != nil {
+			InflightReservationFromContext(ctx).HoldUntilExpiry()
 			slog.Warn("invalidate balance cache after exhausted deduction failed",
 				"user_id", p.User.ID,
-				"new_balance", *result.NewBalance,
+				"new_balance", result.NewBalance,
 				"balance_overdrafted", result.BalanceOverdrafted,
 				"error", err,
 			)
 		}
-		return
+		return err
 	}
-	if deps.billingCacheService.InflightReservationEnabled() {
+	if p.waitForCache || deps.billingCacheService.InflightReservationEnabled() {
 		// 在途预留开启时同步扣减余额缓存：计费任务结束后才会释放预留，
 		// 必须保证此时准入读取的缓存余额已反映本次扣费，否则释放与扣减之间
 		// 仍存在「在途=0 且余额未扣」的窗口。本函数运行在计费 worker 中，不在请求热路径。
-		err := deps.billingCacheService.DeductBalanceCache(ctx, p.User.ID, p.Cost.ActualCost)
+		err := deps.billingCacheService.DeductBalanceCacheWithVersion(ctx, p.User.ID, p.Cost.ActualCost, p.balanceVersion)
 		if err == nil {
-			return
+			return nil
 		}
-		logger.LegacyPrintf("service.gateway", "Warning: sync deduct balance cache failed for user %d, falling back to queue: %v", p.User.ID, err)
+		InflightReservationFromContext(ctx).HoldUntilExpiry()
+		// Redis may have applied the delta before losing the reply.
+		// Invalidate instead of risking a second deduction.
+		invCtx, invCancel := detachedBillingContext(ctx)
+		defer invCancel()
+		invalidateErr := deps.billingCacheService.InvalidateUserBalance(invCtx, p.User.ID)
+		logger.LegacyPrintf("service.gateway", "sync balance cache deduction failed for user %d: %v", p.User.ID, errors.Join(err, invalidateErr))
+		return errors.Join(err, invalidateErr)
 	}
-	deps.billingCacheService.QueueDeductBalance(p.User.ID, p.Cost.ActualCost)
+	deps.billingCacheService.QueueDeductBalanceWithVersion(p.User.ID, p.Cost.ActualCost, p.balanceVersion)
+	return nil
 }
 
 // notifyBalanceLow sends balance low notification after deduction.

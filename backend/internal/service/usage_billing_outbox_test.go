@@ -230,8 +230,14 @@ func TestUsageOutboxScopeAndHappyPath(t *testing.T) {
 	})
 	r := &upstreamUsageBillingLanes{outbox: o, UsageSettlementRepository: direct}
 	c, u := outboxInput()
-	_, err := r.ApplyUsage(t.Context(), &c, &u)
+	rec, err := r.ApplyUsage(t.Context(), &c, &u)
 	require.NoError(t, err)
+	require.NotNil(t, rec.cacheAck)
+	require.EqualValues(t, 1, o.stats().Pending)
+	tickets, err := o.due(t.Context())
+	require.NoError(t, err)
+	require.Empty(t, tickets)
+	rec.cacheAck(nil)
 	require.Empty(t, dueNow(t, o))
 	for _, change := range []func(*UsageBillingCommand, *UsageLog){
 		func(c *UsageBillingCommand, u *UsageLog) { c.FundingLeaseID = "lease" },

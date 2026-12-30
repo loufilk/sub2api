@@ -8,7 +8,14 @@ func (s *APIKeyService) InvalidateAuthCacheByKey(ctx context.Context, key string
 		return
 	}
 	cacheKey := s.authCacheKey(key)
-	s.deleteAuthCache(ctx, cacheKey)
+	_ = s.deleteAuthCache(ctx, cacheKey)
+}
+
+func (s *APIKeyService) InvalidateAuthCacheByKeyChecked(ctx context.Context, key string) error {
+	if key == "" {
+		return nil
+	}
+	return s.deleteAuthCache(ctx, s.authCacheKey(key))
 }
 
 // InvalidateAuthCacheByUserID 清除用户相关的 API Key 认证缓存
@@ -43,7 +50,7 @@ func (s *APIKeyService) deleteAuthCacheByKeys(ctx context.Context, keys []string
 		if key == "" {
 			continue
 		}
-		s.deleteAuthCache(ctx, s.authCacheKey(key))
+		_ = s.deleteAuthCache(ctx, s.authCacheKey(key))
 	}
 }
 

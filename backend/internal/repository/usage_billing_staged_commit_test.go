@@ -33,15 +33,18 @@ func TestStagedBillingBatchAmbiguousCommitRequiresEveryReceipt(t *testing.T) {
 				}
 				journal.AddRow(key.RequestID, key.APIKeyID, 1, payload, initial, `{"Applied":true,"NewBalance":99}`, cmd.RequestFingerprint)
 			}
+			reservations := sqlmock.NewRows([]string{"id", "key", "attempt"})
+			if state == "other_settler" {
+				reservations.AddRow("one", 2, 1).AddRow("two", 2, 1)
+			}
+			mock.ExpectQuery("WITH due AS MATERIALIZED").WillReturnRows(reservations)
 			mock.ExpectBegin()
 			mock.ExpectQuery("SELECT e.request_id,e.api_key_id,e.schema_version").WillReturnRows(journal)
 			if state == "other_settler" {
 				mock.ExpectQuery("INSERT INTO usage_billing_dedup").WillReturnRows(sqlmock.NewRows([]string{"id", "request_id", "api_key_id"}).AddRow(1, "one", 2).AddRow(2, "two", 2))
 				mock.ExpectQuery("FROM usage_billing_dedup_archive").WillReturnRows(sqlmock.NewRows([]string{"request_id", "api_key_id", "request_fingerprint"}))
 				mock.ExpectQuery("SELECT EXISTS").WillReturnRows(sqlmock.NewRows([]string{"exists"}).AddRow(false))
-				for range keys {
-					mock.ExpectExec("INSERT INTO usage_logs").WillReturnResult(sqlmock.NewResult(0, 1))
-				}
+				mock.ExpectExec("WITH input .*INSERT INTO usage_logs").WillReturnResult(sqlmock.NewResult(0, 2))
 				mock.ExpectExec("UPDATE usage_billing_events e SET state=v.state").WillReturnResult(sqlmock.NewResult(0, 2))
 			}
 			mock.ExpectCommit().WillReturnError(errors.New("commit response lost"))

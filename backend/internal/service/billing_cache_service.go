@@ -2,8 +2,8 @@ package service
 
 import (
 	"context"
+	"errors"
 	"fmt"
-	"github.com/Wei-Shaw/sub2api/internal/pkg/requesttiming"
 	"math"
 	"strconv"
 	"sync"
@@ -13,6 +13,7 @@ import (
 	"github.com/Wei-Shaw/sub2api/internal/config"
 	infraerrors "github.com/Wei-Shaw/sub2api/internal/pkg/errors"
 	"github.com/Wei-Shaw/sub2api/internal/pkg/logger"
+	"github.com/Wei-Shaw/sub2api/internal/pkg/requesttiming"
 	"github.com/Wei-Shaw/sub2api/internal/pkg/timezone"
 	"golang.org/x/sync/singleflight"
 )
@@ -84,6 +85,9 @@ const (
 
 // cacheWriteTask 缓存写入任务
 type cacheWriteTask struct {
+	version          uint64
+	balanceEpoch     uint64
+	populateUntil    time.Time
 	kind             cacheWriteKind
 	userID           int64
 	groupID          int64
@@ -106,6 +110,8 @@ type subscriptionCacheInvalidationPubSub interface {
 // BillingCacheService 计费缓存服务
 // 负责余额和订阅数据的缓存管理，提供高性能的计费资格检查
 type BillingCacheService struct {
+	balanceEpochs            [256]atomic.Uint64
+	quotaEpochs              [256]atomic.Uint64
 	settlements              *balanceSettlements
 	teamRepo                 TeamRuntimeRepository
 	autoCredit               AutoCreditRepository
@@ -160,6 +166,9 @@ func NewBillingCacheService(
 		userGroupRateRepo:     userGroupRateRepo,
 		cfg:                   cfg,
 		userPlatformQuotaRepo: userPlatformQuotaRepo,
+	}
+	if hooks, ok := cache.(interface{ RegisterQuotaInvalidationHook(func(int64, string)) }); ok {
+		hooks.RegisterQuotaInvalidationHook(func(userID int64, _ string) { svc.quotaEpoch(userID).Add(1) })
 	}
 	svc.circuitBreaker = newBillingCircuitBreaker(cfg.Billing.CircuitBreaker)
 	svc.startCacheWriteWorkers()
@@ -234,7 +243,9 @@ func (s *BillingCacheService) cacheWriteWorker(ch <-chan cacheWriteTask) {
 		ctx, cancel := context.WithTimeout(context.Background(), cacheWriteTimeout)
 		switch task.kind {
 		case cacheWriteSetBalance:
-			s.setBalanceCache(ctx, task.userID, task.balance)
+			if task.balanceEpoch == s.balanceEpoch(task.userID).Load() && (task.populateUntil.IsZero() || time.Now().Before(task.populateUntil)) {
+				s.setBalanceCache(ctx, task.userID, task.balance)
+			}
 		case cacheWriteSetSubscription:
 			s.setSubscriptionCache(ctx, task.userID, task.groupID, task.subscriptionData)
 		case cacheWriteUpdateSubscriptionUsage:
@@ -244,11 +255,7 @@ func (s *BillingCacheService) cacheWriteWorker(ch <-chan cacheWriteTask) {
 				}
 			}
 		case cacheWriteDeductBalance:
-			if s.cache != nil {
-				if err := s.cache.DeductUserBalance(ctx, task.userID, task.amount); err != nil {
-					logger.LegacyPrintf("service.billing_cache", "Warning: deduct balance cache failed for user %d: %v", task.userID, err)
-				}
-			}
+			s.applyQueuedBalanceDeduction(ctx, task)
 		case cacheWriteUpdateRateLimitUsage:
 			if s.cache != nil {
 				if err := s.cache.UpdateAPIKeyRateLimitUsage(ctx, task.apiKeyID, task.amount); err != nil {
@@ -354,17 +361,24 @@ func (s *BillingCacheService) GetUserBalance(ctx context.Context, userID int64) 
 	}
 
 	// 缓存未命中：singleflight 合并同一 userID 的并发回源请求。
-	value, err, _ := s.balanceLoadSF.Do(strconv.FormatInt(userID, 10), func() (any, error) {
+	epoch := s.balanceEpoch(userID).Load()
+	loadKey := strconv.FormatInt(userID, 10) + "/" + strconv.FormatUint(epoch, 10)
+	value, err, _ := s.balanceLoadSF.Do(loadKey, func() (any, error) {
 		loadCtx, cancel := context.WithTimeout(context.Background(), balanceLoadTimeout)
 		defer cancel()
 
+		// Expire delayed fills before the cross-instance Redis fence lapses.
+		until := time.Now().Add(balanceLoadTimeout + cacheWriteTimeout)
 		balance, err := s.getUserBalanceFromDB(loadCtx, userID)
 		if err != nil {
 			return nil, err
 		}
 
-		// 异步建立缓存
+		if s.balanceEpoch(userID).Load() != epoch {
+			return balance, nil
+		}
 		_ = s.enqueueCacheWrite(cacheWriteTask{
+			balanceEpoch: epoch, populateUntil: until,
 			kind:    cacheWriteSetBalance,
 			userID:  userID,
 			balance: balance,
@@ -390,18 +404,51 @@ func (s *BillingCacheService) getUserBalanceFromDB(ctx context.Context, userID i
 	return user.Balance, nil
 }
 
+func (s *BillingCacheService) balanceEpoch(userID int64) *atomic.Uint64 {
+	return &s.balanceEpochs[uint64(userID)%uint64(len(s.balanceEpochs))]
+}
+
+type balanceCachePopulator interface {
+	PopulateUserBalance(context.Context, int64, float64) error
+}
+
 // setBalanceCache 设置余额缓存
 func (s *BillingCacheService) setBalanceCache(ctx context.Context, userID int64, balance float64) {
 	if s.cache == nil {
 		return
 	}
-	if err := s.cache.SetUserBalance(ctx, userID, balance); err != nil {
+	populate := s.cache.SetUserBalance
+	if p, ok := s.cache.(balanceCachePopulator); ok {
+		populate = p.PopulateUserBalance
+	}
+	if err := populate(ctx, userID, balance); err != nil {
 		logger.LegacyPrintf("service.billing_cache", "Warning: set balance cache failed for user %d: %v", userID, err)
 	}
 }
 
+type versionedBalanceCache interface {
+	ObserveBalanceCacheVersion(context.Context, int64) int64
+	DeductUserBalanceWithVersion(context.Context, int64, float64, int64) error
+}
+
+func (s *BillingCacheService) ObserveBalanceCacheVersion(ctx context.Context, userID int64) int64 {
+	if c, ok := s.cache.(versionedBalanceCache); ok {
+		return c.ObserveBalanceCacheVersion(ctx, userID)
+	}
+	return 0
+}
+
+func (s *BillingCacheService) DeductBalanceCacheWithVersion(ctx context.Context, userID int64, amount float64, version int64) error {
+	if c, ok := s.cache.(versionedBalanceCache); ok {
+		s.balanceEpoch(userID).Add(1)
+		return c.DeductUserBalanceWithVersion(ctx, userID, amount, version)
+	}
+	return s.DeductBalanceCache(ctx, userID, amount)
+}
+
 // DeductBalanceCache 扣减余额缓存（同步调用）
 func (s *BillingCacheService) DeductBalanceCache(ctx context.Context, userID int64, amount float64) error {
+	s.balanceEpoch(userID).Add(1)
 	if s.cache == nil {
 		return nil
 	}
@@ -410,26 +457,38 @@ func (s *BillingCacheService) DeductBalanceCache(ctx context.Context, userID int
 
 // QueueDeductBalance 异步扣减余额缓存
 func (s *BillingCacheService) QueueDeductBalance(userID int64, amount float64) {
+	ctx, cancel := context.WithTimeout(context.Background(), cacheWriteTimeout)
+	defer cancel()
+	s.QueueDeductBalanceWithVersion(userID, amount, s.ObserveBalanceCacheVersion(ctx, userID))
+}
+
+func (s *BillingCacheService) QueueDeductBalanceWithVersion(userID int64, amount float64, version int64) {
+	s.balanceEpoch(userID).Add(1)
 	if s.cache == nil {
 		return
 	}
-	// 队列满时同步回退，避免关键扣减被静默丢弃。
-	if s.enqueueCacheWrite(cacheWriteTask{
-		kind:   cacheWriteDeductBalance,
-		userID: userID,
-		amount: amount,
-	}) {
+	task := cacheWriteTask{kind: cacheWriteDeductBalance, userID: userID, amount: amount, version: uint64(version)}
+	if s.enqueueCacheWrite(task) {
 		return
 	}
 	ctx, cancel := context.WithTimeout(context.Background(), cacheWriteTimeout)
 	defer cancel()
-	if err := s.DeductBalanceCache(ctx, userID, amount); err != nil {
-		logger.LegacyPrintf("service.billing_cache", "Warning: deduct balance cache fallback failed for user %d: %v", userID, err)
+	s.applyQueuedBalanceDeduction(ctx, task)
+}
+
+func (s *BillingCacheService) applyQueuedBalanceDeduction(ctx context.Context, task cacheWriteTask) {
+	if err := s.DeductBalanceCacheWithVersion(ctx, task.userID, task.amount, int64(task.version)); err != nil {
+		// A lost reply may follow a successful debit. Never repeat the delta.
+		invalidate, cancel := context.WithTimeout(context.Background(), cacheWriteTimeout)
+		defer cancel()
+		invErr := s.InvalidateUserBalance(invalidate, task.userID)
+		logger.LegacyPrintf("service.billing_cache", "Warning: deduct balance cache failed for user %d: %v", task.userID, errors.Join(err, invErr))
 	}
 }
 
 // InvalidateUserBalance 失效用户余额缓存
 func (s *BillingCacheService) InvalidateUserBalance(ctx context.Context, userID int64) error {
+	s.balanceEpoch(userID).Add(1)
 	if s.cache == nil {
 		return nil
 	}
@@ -601,39 +660,27 @@ func (s *BillingCacheService) InvalidateAPIKeyRateLimit(ctx context.Context, key
 // API Key 限速缓存方法
 // ============================================
 
-// checkAPIKeyRateLimits checks rate limit windows for an API key.
-// It loads usage from Redis cache (falling back to DB on cache miss),
-// resets expired windows in-memory and triggers async DB reset,
-// and returns an error if any window limit is exceeded.
+// SQL is authoritative even on a Redis hit. A direct settlement on another
+// node may have committed while its cache connection was down.
 func (s *BillingCacheService) checkAPIKeyRateLimits(ctx context.Context, apiKey *APIKey) error {
-	return s.checkAPIKeyRateLimitsWithPending(ctx, apiKey, 0)
-}
-
-// checkAPIKeyRateLimitsWithPending 在窗口用量上叠加 pending（即将扣除的金额）后检查限速窗口。
-func (s *BillingCacheService) checkAPIKeyRateLimitsWithPending(ctx context.Context, apiKey *APIKey, pending float64) error {
-	if s.cache == nil {
-		// No cache: fall back to reading from DB directly
-		if s.apiKeyRateLimitLoader == nil {
-			return nil
-		}
-		data, err := s.apiKeyRateLimitLoader.GetRateLimitData(ctx, apiKey.ID)
-		if err != nil {
-			return nil // Don't block requests on DB errors
-		}
-		return s.evaluateRateLimits(ctx, apiKey, data.Usage5h, data.Usage1d, data.Usage7d,
-			data.Window5hStart, data.Window1dStart, data.Window7dStart, pending)
+	if s.apiKeyRateLimitLoader == nil {
+		return ErrBillingServiceUnavailable
 	}
-
-	cacheData, err := s.cache.GetAPIKeyRateLimit(ctx, apiKey.ID)
-	if err != nil {
-		// Cache miss: load from DB and populate cache
-		if s.apiKeyRateLimitLoader == nil {
-			return nil
+	// Keep the shared snapshot warm for legacy readers. Acquire ownership
+	// before reading SQL so an intervening invalidation revokes the fill.
+	var fill func(*APIKeyRateLimitCacheData)
+	if cache, ok := s.cache.(interface {
+		BeginAPIKeyRateLimitFill(context.Context, int64) func(*APIKeyRateLimitCacheData)
+	}); ok {
+		if _, err := s.cache.GetAPIKeyRateLimit(ctx, apiKey.ID); err != nil {
+			fill = cache.BeginAPIKeyRateLimitFill(ctx, apiKey.ID)
 		}
-		dbData, dbErr := s.apiKeyRateLimitLoader.GetRateLimitData(ctx, apiKey.ID)
-		if dbErr != nil {
-			return nil // Don't block requests on DB errors
-		}
+	}
+	dbData, err := s.apiKeyRateLimitLoader.GetRateLimitData(ctx, apiKey.ID)
+	if err != nil || dbData == nil {
+		return ErrBillingServiceUnavailable
+	}
+	if fill != nil {
 		// Build cache entry from DB data
 		cacheEntry := &APIKeyRateLimitCacheData{
 			Usage5h: dbData.Usage5h,
@@ -649,10 +696,20 @@ func (s *BillingCacheService) checkAPIKeyRateLimitsWithPending(ctx context.Conte
 		if dbData.Window7dStart != nil {
 			cacheEntry.Window7d = dbData.Window7dStart.Unix()
 		}
-		_ = s.cache.SetAPIKeyRateLimit(ctx, apiKey.ID, cacheEntry)
-		cacheData = cacheEntry
+		fill(cacheEntry)
 	}
+	return s.evaluateRateLimits(ctx, apiKey, dbData.Usage5h, dbData.Usage1d, dbData.Usage7d, dbData.Window5hStart, dbData.Window1dStart, dbData.Window7dStart, 0)
+}
 
+// Only used for fixed-charge reservations without a repository, after admission.
+func (s *BillingCacheService) checkCachedFixedChargeWindows(ctx context.Context, apiKey *APIKey, pending float64) error {
+	if s.cache == nil {
+		return ErrBillingServiceUnavailable
+	}
+	cacheData, err := s.cache.GetAPIKeyRateLimit(ctx, apiKey.ID)
+	if err != nil || cacheData == nil {
+		return ErrBillingServiceUnavailable
+	}
 	var w5h, w1d, w7d *time.Time
 	if cacheData.Window5h > 0 {
 		t := time.Unix(cacheData.Window5h, 0)
@@ -909,13 +966,16 @@ func (s *BillingCacheService) checkFixedChargeAPIKey(ctx context.Context, apiKey
 			return ErrAPIKeyQuotaExhausted
 		}
 		if apiKey.HasRateLimits() {
-			return s.checkAPIKeyRateLimitsWithPending(ctx, apiKey, pending)
+			return s.checkCachedFixedChargeWindows(ctx, apiKey, pending)
 		}
 		return nil
 	}
 	data, err := s.apiKeyRateLimitLoader.GetRateLimitData(ctx, apiKey.ID)
 	if err != nil {
 		return ErrBillingServiceUnavailable.WithCause(err)
+	}
+	if data == nil {
+		return ErrBillingServiceUnavailable
 	}
 	exceeds := func(usage, limit float64) bool {
 		return limit > 0 && usage+pending > limit
@@ -1316,6 +1376,7 @@ func (s *BillingCacheService) checkUserPlatformQuotaEligibility(
 		ok       bool
 		cacheErr error
 	)
+	epoch := s.quotaEpoch(userID).Load()
 	if s.cache != nil {
 		entry, ok, cacheErr = s.getPlatformQuotaCache(ctx, userID, platform)
 	} else {
@@ -1366,7 +1427,7 @@ func (s *BillingCacheService) checkUserPlatformQuotaEligibility(
 		// refresh 会把短 TTL 误升级为 86400s;其 enforcement(下方 limit!=nil 比较)因 limit 全 nil 永远放行,
 		// 跳过 refresh 不改变结果。
 		isSentinel := entry.DailyLimitUSD == nil && entry.WeeklyLimitUSD == nil && entry.MonthlyLimitUSD == nil
-		if windowExpired && s.cache != nil && !isSentinel {
+		if windowExpired && s.cache != nil && !isSentinel && s.quotaEpoch(userID).Load() == epoch {
 			refreshed := &UserPlatformQuotaCacheEntry{
 				DailyUsageUSD:      dailyUsage,
 				WeeklyUsageUSD:     weeklyUsage,
@@ -1381,7 +1442,7 @@ func (s *BillingCacheService) checkUserPlatformQuotaEligibility(
 			}
 			ttl := time.Duration(s.cfg.Billing.UserPlatformQuotaCacheTTLSeconds) * time.Second
 			setCtx, setCancel := context.WithTimeout(context.Background(), 50*time.Millisecond)
-			if setErr := s.setPlatformQuotaCache(setCtx, userID, platform, refreshed, ttl); setErr != nil {
+			if setErr := s.refreshPlatformQuotaCache(setCtx, userID, platform, refreshed, ttl); setErr != nil {
 				logger.LegacyPrintf("service.billing_cache",
 					"Warning: refresh expired user platform quota cache failed user=%d platform=%s: %v",
 					userID, platform, setErr)
@@ -1402,7 +1463,7 @@ func (s *BillingCacheService) checkUserPlatformQuotaEligibility(
 
 	// A burst of misses must share both the read and the cache fill. Keep
 	// callers that saw Redis errors on a DB-only path, with no cache mutation.
-	sfKey := strconv.FormatInt(userID, 10) + ":" + platform
+	sfKey := strconv.FormatInt(userID, 10) + ":" + platform + ":" + strconv.FormatUint(epoch, 10)
 	fill := s.cache != nil && cacheErr == nil
 	if !fill {
 		sfKey = "db-only:" + sfKey
@@ -1415,7 +1476,7 @@ func (s *BillingCacheService) checkUserPlatformQuotaEligibility(
 			logger.LegacyPrintf("service.billing_cache", "Warning: platform quota lookup failed user=%d platform=%s: %v", userID, platform, err)
 			return nil, ErrBillingServiceUnavailable.WithCause(err)
 		}
-		return nil, s.checkLoadedPlatformQuota(userID, platform, rec, fill)
+		return nil, s.checkLoadedPlatformQuota(userID, platform, rec, fill, epoch)
 	})
 	select {
 	case res := <-ch:
@@ -1425,7 +1486,11 @@ func (s *BillingCacheService) checkUserPlatformQuotaEligibility(
 	}
 }
 
-func (s *BillingCacheService) checkLoadedPlatformQuota(userID int64, platform string, rec *UserPlatformQuotaRecord, fill bool) error {
+func (s *BillingCacheService) quotaEpoch(user int64) *atomic.Uint64 {
+	return &s.quotaEpochs[uint64(user)%uint64(len(s.quotaEpochs))]
+}
+
+func (s *BillingCacheService) checkLoadedPlatformQuota(userID int64, platform string, rec *UserPlatformQuotaRecord, fill bool, epoch uint64) error {
 	if rec == nil {
 		// 仅在 cache 可用且本次 GET 未出错时回填 sentinel:Redis GET 故障(cacheErr!=nil)
 		// 时不回填,与下方 line ~1201 "Redis 故障时 fail-open:不回填" 保持一致,
@@ -1448,7 +1513,7 @@ func (s *BillingCacheService) checkLoadedPlatformQuota(userID int64, platform st
 				sentinelTTL = time.Hour
 			}
 			setCtx, setCancel := context.WithTimeout(context.Background(), 50*time.Millisecond)
-			if setErr := s.setPlatformQuotaCache(setCtx, userID, platform, sentinel, sentinelTTL); setErr != nil {
+			if setErr := s.populateQuotaCache(setCtx, userID, platform, sentinel, sentinelTTL, epoch); setErr != nil {
 				userPlatformQuotaSentinelSetCacheErrorTotal.Add(1)
 				logger.LegacyPrintf("service.billing_cache", "Warning: set sentinel quota cache failed user=%d platform=%s: %v", userID, platform, setErr)
 			}
@@ -1490,7 +1555,7 @@ func (s *BillingCacheService) checkLoadedPlatformQuota(userID int64, platform st
 		// 避免请求 ctx 提前取消（客户端断连/上游超时）导致 cache 回填失败,
 		// 让下一次 preflight 仍然 MISS 并击穿到 DB（高并发下增大 DB 压力）。
 		setCtx, setCancel := context.WithTimeout(context.Background(), 50*time.Millisecond)
-		if setErr := s.setPlatformQuotaCache(setCtx, userID, platform, newEntry, ttl); setErr != nil {
+		if setErr := s.populateQuotaCache(setCtx, userID, platform, newEntry, ttl, epoch); setErr != nil {
 			logger.LegacyPrintf("service.billing_cache", "Warning: set user platform quota cache failed user=%d platform=%s: %v", userID, platform, setErr)
 		}
 		setCancel()

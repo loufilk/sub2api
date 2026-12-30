@@ -7,6 +7,8 @@ import (
 	"math"
 	"time"
 
+	"entgo.io/ent/dialect"
+
 	dbent "github.com/Wei-Shaw/sub2api/ent"
 	"github.com/Wei-Shaw/sub2api/internal/service"
 	"github.com/lib/pq"
@@ -178,17 +180,8 @@ func applyTeamBilling(ctx context.Context, tx *sql.Tx, c *service.UsageBillingCo
 	return err
 }
 
-func hasTeamBilling(cmds []*service.UsageBillingCommand) bool {
-	for _, c := range cmds {
-		if c != nil && c.TeamID != nil {
-			return true
-		}
-	}
-	return false
-}
-
 func (r *apiKeyRepository) RotateTeamCredential(ctx context.Context, teamID, actor, keyID int64, stored string) error {
-	return r.withTeamKeyMutation(ctx, teamID, actor, keyID, "key_rotated", nil, func(ctx context.Context, tc *dbent.Client) error {
+	return r.withTeamKeyMutation(ctx, teamID, actor, keyID, "key_rotated", nil, false, func(ctx context.Context, tc *dbent.Client) error {
 		result, err := tc.ExecContext(ctx, `UPDATE api_keys SET key=$2,updated_at=now() WHERE id=$1 AND deleted_at IS NULL`, keyID, stored)
 		return subsiteAffected(result, err)
 	})
@@ -196,13 +189,22 @@ func (r *apiKeyRepository) RotateTeamCredential(ctx context.Context, teamID, act
 
 // Check the current membership and self-service switch under the same locks as
 // the key change. A failed edit, deletion or rotation must not leave an event.
-func (r *apiKeyRepository) withTeamKeyMutation(ctx context.Context, team, actor, key int64, action string, bindings []int64, mutate func(context.Context, *dbent.Client) error) error {
+func (r *apiKeyRepository) withTeamKeyMutation(ctx context.Context, team, actor, key int64, action string, bindings []int64, lockGrant bool, mutate func(context.Context, *dbent.Client) error) error {
 	tx, err := r.client.Tx(ctx)
 	if err != nil {
 		return err
 	}
 	defer func() { _ = tx.Rollback() }()
 	tc := tx.Client()
+	if lockGrant && tc.Driver().Dialect() == dialect.Postgres {
+		// The authorization query below already locks k. Take team and grant first.
+		if _, err := tc.ExecContext(ctx, `SELECT id FROM teams WHERE id=$1 FOR UPDATE`, team); err != nil {
+			return err
+		}
+		if err := lockKeyGrant(ctx, tc, key); err != nil {
+			return err
+		}
+	}
 	rows, err := tc.QueryContext(ctx, `SELECT k.user_id,holder.allowed_group_ids,holder.status
 		FROM teams t JOIN team_members m ON m.team_id=t.id AND m.user_id=$2
 		JOIN api_keys k ON k.team_id=t.id AND k.id=$3 AND k.deleted_at IS NULL

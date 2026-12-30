@@ -187,14 +187,15 @@ type AccountQuotaState struct {
 }
 
 type UsageBillingApplyResult struct {
-	BalanceQueued        bool // pending wallet debit. Quota and usage have already committed.
-	Applied              bool
-	AutoCreditIssued     bool // balance delta includes a receivable; invalidate rather than replay a debit
-	APIKeyQuotaExhausted bool
-	PlatformQuotaApplied bool               // durable SQL effect; do not replay legacy cache/DB increments
-	NewBalance           *float64           // post-deduction balance (nil = no balance deduction)
-	BalanceOverdrafted   bool               // true when the sufficient-balance guard missed and debt was still recorded
-	QuotaState           *AccountQuotaState // post-increment quota state (nil = no quota increment)
+	BalanceQueued          bool // pending wallet debit. Quota and usage have already committed.
+	Applied                bool
+	AutoCreditIssued       bool // balance delta includes a receivable; invalidate rather than replay a debit
+	APIKeyQuotaExhausted   bool
+	PlatformQuotaApplied   bool               // durable SQL matched and incremented an active platform quota
+	PlatformQuotaEvaluated bool               // durable SQL checked platform quotas, including absent limits
+	NewBalance             *float64           // post-deduction balance (nil = no balance deduction)
+	BalanceOverdrafted     bool               // true when the sufficient-balance guard missed and debt was still recorded
+	QuotaState             *AccountQuotaState // post-increment quota state (nil = no quota increment)
 }
 
 // BatchImageBalanceHoldCommand describes an idempotent balance hold operation.

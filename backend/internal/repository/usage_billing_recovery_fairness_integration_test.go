@@ -125,6 +125,14 @@ func TestUsageBillingRecoveryPassesLockedPrefixAndRevisitsReceipts(t *testing.T)
 		RETURN NEW; END $$; CREATE TRIGGER %s BEFORE INSERT ON usage_logs FOR EACH ROW EXECUTE FUNCTION %s()`,
 		name, cmdA.APIKeyID, keysA[0].RequestID, name, name, name))
 	require.NoError(t, err)
+	// Shorten only the fixture lease. Once the live transaction holds all
+	// event locks, let those leases expire to exercise the locked prefix.
+	_, err = repo.db.ExecContext(ctx, `CREATE FUNCTION short_attempt() RETURNS trigger LANGUAGE plpgsql AS $$
+ BEGIN
+ IF NEW.failure_code='attempt_reserved' THEN NEW.next_attempt_at=statement_timestamp()+interval '2 seconds'; END IF;
+ RETURN NEW; END; $$;
+ CREATE TRIGGER short_attempt BEFORE UPDATE ON usage_billing_events FOR EACH ROW EXECUTE FUNCTION short_attempt()`)
+	require.NoError(t, err)
 	owner := strconv.FormatInt(cmdA.UserID, 10)
 	hold, err := repo.admission.acquire(ctx, owner, repo.db.Stats().MaxOpenConnections)
 	require.NoError(t, err)
@@ -190,6 +198,15 @@ func TestUsageBillingRecoveryPassesLockedPrefixAndRevisitsReceipts(t *testing.T)
 		require.Zero(t, before[key].Logs)
 		require.Equal(t, "99.90000000", before[key].Balance)
 	}
+	// B must sort behind the expired A reservations.
+	var dueAt time.Time
+	require.NoError(t, repo.db.QueryRowContext(ctx, "SELECT max(next_attempt_at) FROM usage_billing_events WHERE api_key_id=$1 AND state='pending'", cmdA.APIKeyID).Scan(&dueAt))
+	_, err = repo.db.ExecContext(ctx, "UPDATE usage_billing_events SET next_attempt_at=$1::timestamptz+interval '1 millisecond' WHERE api_key_id=$2", dueAt, cmdB.APIKeyID)
+	require.NoError(t, err)
+	require.Eventually(t, func() bool {
+		var due int
+		return repo.db.QueryRowContext(ctx, "SELECT count(*) FROM usage_billing_events WHERE state='pending' AND next_attempt_at<=now()").Scan(&due) == nil && due == 65
+	}, 5*time.Second, 10*time.Millisecond)
 	worker, observer := startFairnessRecovery(t, repo, cacheService)
 	selected := waitAdmissionRecoveryValue(t, observer.selected)
 	require.Len(t, selected, 64)

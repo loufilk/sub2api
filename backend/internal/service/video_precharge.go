@@ -10,12 +10,13 @@ import (
 
 // VideoPrecharge is internal. Never serialize the event into panel responses.
 type VideoPrecharge struct {
-	Task       VideoTask
-	Event      UsageBillingEvent
-	UpstreamID string
-	State      string
-	Amount     float64
-	CacheDirty bool
+	Task                 VideoTask
+	Event                UsageBillingEvent
+	UpstreamID           string
+	State                string
+	Amount               float64
+	CacheDirty           bool
+	PlatformQuotaApplied bool
 }
 
 var ErrVideoDuplicate = errors.New("video submission already recorded")

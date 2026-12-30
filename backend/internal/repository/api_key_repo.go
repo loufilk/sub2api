@@ -275,20 +275,24 @@ func (r *apiKeyRepository) GetByKeyForAuth(ctx context.Context, key string) (*se
 }
 
 func (r *apiKeyRepository) Update(ctx context.Context, key *service.APIKey, fields service.APIKeyUpdateFields) error {
+	mutate := func(ctx context.Context, _ *dbent.Client) error {
+		if err := r.update(ctx, key, fields); err != nil {
+			return err
+		}
+		if fields.GroupID {
+			return r.replaceExtraGroups(ctx, key)
+		}
+		return nil
+	}
 	if team, actor := service.TeamKeyOperator(ctx); team > 0 && actor > 0 && !fields.IsEmpty() {
 		var bindings []int64
 		if fields.GroupID {
 			bindings = key.ConfiguredGroupIDs()
 		}
-		return r.withTeamKeyMutation(ctx, team, actor, key.ID, "key_updated", bindings, func(ctx context.Context, _ *dbent.Client) error {
-			if err := r.update(ctx, key, fields); err != nil {
-				return err
-			}
-			if fields.GroupID {
-				return r.replaceExtraGroups(ctx, key)
-			}
-			return nil
-		})
+		return r.withTeamKeyMutation(ctx, team, actor, key.ID, "key_updated", bindings, fields.Status, mutate)
+	}
+	if fields.Status && r.client.Driver().Dialect() == dialect.Postgres {
+		return r.withGrantLock(ctx, key.ID, mutate)
 	}
 	if fields.GroupID {
 		return r.mutateWithGroups(ctx, key, func(ctx context.Context) error { return r.update(ctx, key, fields) })
@@ -427,10 +431,17 @@ func (r *apiKeyRepository) update(ctx context.Context, key *service.APIKey, fiel
 }
 
 func (r *apiKeyRepository) Delete(ctx context.Context, id int64) error {
+	if r.client.Driver().Dialect() == dialect.Postgres {
+		return r.withGrantLock(ctx, id, func(ctx context.Context, client *dbent.Client) error { return deleteAPIKey(ctx, client, id) })
+	}
+	return deleteAPIKey(ctx, r.client, id)
+}
+
+func deleteAPIKey(ctx context.Context, client *dbent.Client, id int64) error {
 	// 存在唯一键约束 生成tombstone key 用来释放原key，长度远小于 128，满足 schema 限制
 	tombstoneKey := fmt.Sprintf("__deleted__%d__%d", id, time.Now().UnixNano())
 	// 显式软删除：避免依赖 Hook 行为，确保 deleted_at 一定被设置。
-	affected, err := r.client.APIKey.Update().
+	affected, err := client.APIKey.Update().
 		Where(apikey.IDEQ(id), apikey.DeletedAtIsNil()).
 		SetKey(tombstoneKey).
 		SetDeletedAt(time.Now()).
@@ -442,7 +453,7 @@ func (r *apiKeyRepository) Delete(ctx context.Context, id int64) error {
 		return err
 	}
 	if affected == 0 {
-		exists, err := r.client.APIKey.Query().
+		exists, err := client.APIKey.Query().
 			Where(apikey.IDEQ(id)).
 			Exist(mixins.SkipSoftDelete(ctx))
 		if err != nil {
@@ -462,29 +473,50 @@ func (r *apiKeyRepository) Delete(ctx context.Context, id int64) error {
 func (r *apiKeyRepository) DeleteWithAudit(ctx context.Context, id int64) error {
 	tombstoneKey := fmt.Sprintf("__deleted__%d__%d", id, time.Now().UnixNano())
 	if team, actor := service.TeamKeyOperator(ctx); team > 0 && actor > 0 {
-		return r.withTeamKeyMutation(ctx, team, actor, id, "key_deleted", nil, func(ctx context.Context, tc *dbent.Client) error {
+		return r.withTeamKeyMutation(ctx, team, actor, id, "key_deleted", nil, true, func(ctx context.Context, tc *dbent.Client) error {
 			return r.deleteWithTombstone(ctx, tc, id, tombstoneKey)
 		})
 	}
 
-	if existingTx := dbent.TxFromContext(ctx); existingTx != nil {
-		return r.deleteWithTombstone(ctx, existingTx.Client(), id, tombstoneKey)
-	}
+	return r.withGrantLock(ctx, id, func(ctx context.Context, tc *dbent.Client) error {
+		return r.deleteWithTombstone(ctx, tc, id, tombstoneKey)
+	})
+}
 
-	tx, err := r.client.Tx(ctx)
-	if err != nil && !errors.Is(err, dbent.ErrTxStarted) {
+// The OAuth retirement trigger also takes the grant lock. Match the billing
+// writer's grant-before-key order, including for currently active bindings.
+func lockKeyGrant(ctx context.Context, client *dbent.Client, id int64) error {
+	if client.Driver().Dialect() != dialect.Postgres {
+		return nil
+	}
+	_, err := client.ExecContext(ctx, `SELECT g.id FROM oauth_app_grants g
+ WHERE g.id IN (SELECT b.grant_id FROM oauth_app_bindings b
+ JOIN api_keys k ON k.id=b.api_key_id WHERE k.id=$1 AND k.key LIKE 'app:%')
+ ORDER BY g.id FOR UPDATE`, id)
+	return err
+}
+
+func (r *apiKeyRepository) withGrantLock(ctx context.Context, id int64, fn func(context.Context, *dbent.Client) error) error {
+	client := clientFromContext(ctx, r.client)
+	var tx *dbent.Tx
+	if dbent.TxFromContext(ctx) == nil {
+		var err error
+		tx, err = client.Tx(ctx)
+		if err != nil && !errors.Is(err, dbent.ErrTxStarted) {
+			return err
+		}
+		if err == nil {
+			defer func() { _ = tx.Rollback() }()
+			client = tx.Client()
+			ctx = dbent.NewTxContext(ctx, tx)
+		}
+	}
+	if err := lockKeyGrant(ctx, client, id); err != nil {
 		return err
 	}
-	exec := r.client
-	if err == nil {
-		defer func() { _ = tx.Rollback() }()
-		exec = tx.Client()
-	}
-
-	if err := r.deleteWithTombstone(ctx, exec, id, tombstoneKey); err != nil {
+	if err := fn(ctx, client); err != nil {
 		return err
 	}
-
 	if tx != nil {
 		return tx.Commit()
 	}
@@ -505,7 +537,7 @@ func (r *apiKeyRepository) deleteWithTombstone(ctx context.Context, exec *dbent.
 	}
 	if affected == 0 {
 		// 并发/重复删除:记录已存在(已软删)则幂等返回 nil(defer 回滚空事务),否则 NotFound。
-		exists, existErr := r.client.APIKey.Query().
+		exists, existErr := exec.APIKey.Query().
 			Where(apikey.IDEQ(id)).
 			Exist(mixins.SkipSoftDelete(ctx))
 		if existErr != nil {
@@ -943,7 +975,7 @@ func (r *apiKeyRepository) UpdateGroupIDByUserAndGroup(ctx context.Context, user
 			SELECT k.id, k.group_id FROM api_keys k
 			WHERE k.user_id = $1 AND k.deleted_at IS NULL AND
 			(k.group_id = $2 OR EXISTS (SELECT 1 FROM api_key_groups g WHERE g.api_key_id = k.id AND g.group_id = $2))
-			FOR UPDATE
+			ORDER BY k.id FOR UPDATE
 		), removed AS (
 			DELETE FROM api_key_groups g USING candidates c WHERE g.api_key_id = c.id AND g.group_id = $2
 		), inserted AS (
