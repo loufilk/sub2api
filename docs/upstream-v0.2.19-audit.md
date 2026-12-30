@@ -8,35 +8,35 @@ v0.2.18 `ac1b8f1271be0d674fa6f074403c1410f30a3a81` → v0.2.19 `dece26153621959c
 
 ## 发布说明清单
 
-- [x] 管理员 API Key：可按操作和资源范围授权，支持过期时间和 IP 白名单；只保存不可逆摘要，撤销记录保留用于审计（源码已集成，动态证据见 PR 与 PROGRESS.md）
-- [x] 按张计费：OpenAI 和 Composite 分组新增「按张计费」开关（默认关闭），一次生成多张图时按上游实际返回的张数计费，只对专用图片端点生效（源码已集成，动态证据见 PR 与 PROGRESS.md）
-- [x] OpenAI：支持 GPT-6.1 Terra 模型（源码已集成，动态证据见 PR 与 PROGRESS.md）
-- [x] Gemini：同账号重试次数可通过 gateway.max_same_account_retries_gemini 配置（默认 4，范围 0–10）（源码已集成，动态证据见 PR 与 PROGRESS.md）
-- [x] Grok：管理端新增账号模型目录诊断，可查看来源、可信状态和与本地映射的差异；手动同步和后台观察统一使用同一套解析规则（源码已集成，动态证据见 PR 与 PROGRESS.md）
-- [x] Gemini：刷新默认模型列表，移除已停用的 2.0/2.5 系列和 3-pro-preview；连接测试默认模型改为 gemini-3.5-flash（源码已集成，动态证据见 PR 与 PROGRESS.md）
-- [x] Gemini：分组内账号都配置了模型映射时，/v1beta/models 列表和详情按声明的模型返回，与 /v1/models 口径一致（源码已集成，动态证据见 PR 与 PROGRESS.md）
-- [x] Gemini：绑定显式缓存的请求在池模式上游网关账号上，按配置在同一账号重试（源码已集成，动态证据见 PR 与 PROGRESS.md）
-- [x] 国产 Coding Plan 账号遇到请求频率型 429 时改为秒级冷却，不再停调到 5h 窗口结束（源码已集成，动态证据见 PR 与 PROGRESS.md）
-- [x] 模型列表刷新在并发冷启动时不再重复请求上游（源码已集成，动态证据见 PR 与 PROGRESS.md）
-- [x] Grok：原生 Responses 和各转换路径都会记录上游原始响应模型，便于审计（源码已集成，动态证据见 PR 与 PROGRESS.md）
-- [x] 修复 Gemini 以 fileData 形式返回的图片未计费的问题（源码已集成，动态证据见 PR 与 PROGRESS.md）
-- [x] 修复渠道按次计费的图片档位丢失 token 用量的问题（源码已集成，动态证据见 PR 与 PROGRESS.md）
-- [x] 修复 DeepSeek V4 Pro 在 9 月 14 日之后定价失效的问题（源码已集成，动态证据见 PR 与 PROGRESS.md）
-- [x] 修复 DeepSeek prompt_cache_hit_tokens 未计为缓存读取的问题（源码已集成，动态证据见 PR 与 PROGRESS.md）
-- [x] 修复 OpenCode 转发 DeepSeek 时 developer 角色导致 422 的问题（源码已集成，动态证据见 PR 与 PROGRESS.md）
-- [x] 修复 Antigravity 非流式畸形工具调用返回空成功响应的问题（源码已集成，动态证据见 PR 与 PROGRESS.md）
-- [x] 修复超大 multipart 图片上传被静默截断的问题，现在直接拒绝（源码已集成，动态证据见 PR 与 PROGRESS.md）
-- [x] 修复分页参数过大时偏移量溢出导致 500 的问题（源码已集成，动态证据见 PR 与 PROGRESS.md）
-- [x] 修复管理员保护规则校验返回 500 的问题，现返回 400（源码已集成，动态证据见 PR 与 PROGRESS.md）
-- [x] 修复保存渠道时覆盖 web_search_emulation 平台维度的问题（源码已集成，动态证据见 PR 与 PROGRESS.md）
-- [x] 修复模型广场分组模型定价被图片兜底档位覆盖的问题（源码已集成，动态证据见 PR 与 PROGRESS.md）
-- [x] 修复 Grok 模型目录快照被失败请求、乱序请求或旧表单覆盖的问题（源码已集成，动态证据见 PR 与 PROGRESS.md）
-- [x] 本版本包含数据库迁移 247（scoped_admin_api_keys 表）和 248（groups.image_count_billing 列），启动时会自动执行（源码已集成，动态证据见 PR 与 PROGRESS.md）
-- [x] Gemini 默认模型列表已移除 2.x 系列；仍需使用这些模型的账号请自行在白名单或模型映射中配置（源码已集成，动态证据见 PR 与 PROGRESS.md）
+- [x] 管理员 API Key：可按操作和资源范围授权，支持过期时间和 IP 白名单；只保存不可逆摘要，撤销记录保留用于审计（源码已集成，动态证据见 PR #590）
+- [x] 按张计费：OpenAI 和 Composite 分组新增「按张计费」开关（默认关闭），一次生成多张图时按上游实际返回的张数计费，只对专用图片端点生效（源码已集成，动态证据见 PR #590）
+- [x] OpenAI：支持 GPT-6.1 Terra 模型（源码已集成，动态证据见 PR #590）
+- [x] Gemini：同账号重试次数可通过 gateway.max_same_account_retries_gemini 配置（默认 4，范围 0–10）（源码已集成，动态证据见 PR #590）
+- [x] Grok：管理端新增账号模型目录诊断，可查看来源、可信状态和与本地映射的差异；手动同步和后台观察统一使用同一套解析规则（源码已集成，动态证据见 PR #590）
+- [x] Gemini：刷新默认模型列表，移除已停用的 2.0/2.5 系列和 3-pro-preview；连接测试默认模型改为 gemini-3.5-flash（源码已集成，动态证据见 PR #590）
+- [x] Gemini：分组内账号都配置了模型映射时，/v1beta/models 列表和详情按声明的模型返回，与 /v1/models 口径一致（源码已集成，动态证据见 PR #590）
+- [x] Gemini：绑定显式缓存的请求在池模式上游网关账号上，按配置在同一账号重试（源码已集成，动态证据见 PR #590）
+- [x] 国产 Coding Plan 账号遇到请求频率型 429 时改为秒级冷却，不再停调到 5h 窗口结束（源码已集成，动态证据见 PR #590）
+- [x] 模型列表刷新在并发冷启动时不再重复请求上游（源码已集成，动态证据见 PR #590）
+- [x] Grok：原生 Responses 和各转换路径都会记录上游原始响应模型，便于审计（源码已集成，动态证据见 PR #590）
+- [x] 修复 Gemini 以 fileData 形式返回的图片未计费的问题（源码已集成，动态证据见 PR #590）
+- [x] 修复渠道按次计费的图片档位丢失 token 用量的问题（源码已集成，动态证据见 PR #590）
+- [x] 修复 DeepSeek V4 Pro 在 9 月 14 日之后定价失效的问题（源码已集成，动态证据见 PR #590）
+- [x] 修复 DeepSeek prompt_cache_hit_tokens 未计为缓存读取的问题（源码已集成，动态证据见 PR #590）
+- [x] 修复 OpenCode 转发 DeepSeek 时 developer 角色导致 422 的问题（源码已集成，动态证据见 PR #590）
+- [x] 修复 Antigravity 非流式畸形工具调用返回空成功响应的问题（源码已集成，动态证据见 PR #590）
+- [x] 修复超大 multipart 图片上传被静默截断的问题，现在直接拒绝（源码已集成，动态证据见 PR #590）
+- [x] 修复分页参数过大时偏移量溢出导致 500 的问题（源码已集成，动态证据见 PR #590）
+- [x] 修复管理员保护规则校验返回 500 的问题，现返回 400（源码已集成，动态证据见 PR #590）
+- [x] 修复保存渠道时覆盖 web_search_emulation 平台维度的问题（源码已集成，动态证据见 PR #590）
+- [x] 修复模型广场分组模型定价被图片兜底档位覆盖的问题（源码已集成，动态证据见 PR #590）
+- [x] 修复 Grok 模型目录快照被失败请求、乱序请求或旧表单覆盖的问题（源码已集成，动态证据见 PR #590）
+- [x] 本版本包含数据库迁移 247（scoped_admin_api_keys 表）和 248（groups.image_count_billing 列），启动时会自动执行（源码已集成，动态证据见 PR #590）
+- [x] Gemini 默认模型列表已移除 2.x 系列；仍需使用这些模型的账号请自行在白名单或模型映射中配置（源码已集成，动态证据见 PR #590）
 
 ## 调用链与 fork 适配
 
-- 先前 ff9739b14 的分页、429、guard、multipart/tool/角色/UTF-16/websearch、Gemini retry/cache/models/singleflight、scoped keys 全部保留，历史 CI 证据仍在 PROGRESS.md。
+- 先前 ff9739b14 的分页、429、guard、multipart/tool/角色/UTF-16/websearch、Gemini retry/cache/models/singleflight、scoped keys 全部保留，历史 CI 记录见 [PR #590](https://github.com/ranxi2001/sub2api/pull/590)。
 - DeepSeek Pro：移除默认价卡按日期转 Flash 的策略，保留 PricingAt 峰谷时点及自定义分组/渠道价格优先级；不修改任何历史账本数据。
 - DeepSeek cache：OpenAI usage fallback 补 prompt_cache_hit_tokens；嵌套 cached_tokens（含显式 0）仍权威。
 - Terra 6.1：协议/别名/目录/价卡独立增加，GPT-5.6 Terra 价卡不覆盖；保留 fork unknown-model fail-closed、priority/context/custom pricing 行为。
