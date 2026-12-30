@@ -941,6 +941,7 @@ func registerUsageRoutes(admin *gin.RouterGroup, h *handler.Handlers) {
 	{
 		usage.GET("", h.Admin.Usage.List)
 		usage.GET("/stats", h.Admin.Usage.Stats)
+		usage.GET("/output-quality", middleware.AdminOnly(), h.Admin.Usage.OutputQuality)
 		usage.GET("/discount-preview", h.Admin.Usage.PreviewUsageDiscount)
 		usage.POST("/discount-preview", h.Admin.Usage.PreviewUsageDiscount)
 		usage.GET("/discount-status", h.Admin.Usage.DiscountStatus)
